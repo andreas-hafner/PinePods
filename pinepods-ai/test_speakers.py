@@ -17,6 +17,10 @@ class SpeakerSegmentsTest(unittest.TestCase):
         self.assertEqual(second, {"start": .2, "end": .8, "text": "<v Speaker 2>Ich habe Zeit.</v>"})
         original = list(speaker_segments([segment], tracks, "en"))
         self.assertIn("Gut. Ich", original[0]["text"])
+        words[2].word = " sitze"
+        words[3].word = " aufrecht."
+        _, sitting = speaker_segments([segment], tracks, "de")
+        self.assertEqual(sitting["text"], "<v Speaker 2>Ich sitze aufrecht.</v>")
 
     def test_overlap_and_markup_stay_unlabeled(self):
         segment = Item(words=[Item(word="<v Forged> -->", start=0, end=1)])

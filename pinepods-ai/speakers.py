@@ -113,7 +113,7 @@ def _speaker(start, end, tracks):
 
 _PREFIXES = {"de": {"Aber", "Also", "Da", "Dann", "Das", "Du", "Er", "Es", "Ich",
                    "Jetzt", "Man", "So", "Und", "Wenn", "Wir"}}
-_VERBS = {"de": {"Ich": {"bin", "gebe", "glaube", "habe", "kann", "muss", "will", "w\u00fcrde"},
+_VERBS = {"de": {"Ich": {"bin", "gebe", "glaube", "habe", "kann", "muss", "sitze", "stehe", "will", "w\u00fcrde"},
                  "Du": {"bist", "hast", "kannst", "willst"},
                  "Wir": {"haben", "k\u00f6nnen", "m\u00fcssen", "sind", "wollen"}}}
 
