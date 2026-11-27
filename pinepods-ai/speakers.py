@@ -5,6 +5,8 @@ from collections import defaultdict
 import logging
 import os
 
+INTRO_DURATION = 120
+
 
 def _diarizer(segmentation, embedding):
     import sherpa_onnx as s
@@ -65,11 +67,11 @@ def diarize(samples):
     model = _diarizer(os.environ["PINEPODS_AI_SPEAKER_SEGMENTATION"],
                       os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"])
     ordered = _intervals(model, samples, constrained=False)
-    if len(samples) > 135 * 16000 and len(ordered) >= 2:
+    if len(samples) > (INTRO_DURATION + 15) * 16000 and len(ordered) >= 2:
         # Give the opening pass five seconds of context beyond the splice.
-        intro = _intervals(model, samples[:125 * 16000], constrained=True)
+        intro = _intervals(model, samples[:(INTRO_DURATION + 5) * 16000], constrained=True)
         if len(intro) >= 2:
-            ordered = _replace_intro(ordered, intro, 120)
+            ordered = _replace_intro(ordered, intro, INTRO_DURATION)
     return [(f"Speaker {i}", spans, [end for _, end in spans])
             for i, spans in enumerate(ordered, 1)]
 
@@ -331,10 +333,47 @@ def _align_answer_prefixes(words, labels):
             labels[i:i + 2] = [verb_label, verb_label]
 
 
+def _recheck_intro_boundaries(words, labels, tracks, samples):
+    """Move a late speaker change to a sentence start when the audio confirms it."""
+    extractor = None
+    for boundary in range(1, len(words)):
+        edge = words[boundary].start
+        if edge >= INTRO_DURATION:
+            break
+        left, right = labels[boundary - 1:boundary + 1]
+        if not left or not right or left == right:
+            continue
+        for start in range(boundary - 1, 0, -1):
+            onset = words[start].start
+            if edge - onset > 3.5 or labels[start] != left or labels[start - 1] != left:
+                break
+            if not words[start - 1].word.rstrip().endswith((".", "!")):
+                continue
+            # Use disjoint context windows from either side of the proposed change.
+            before = words[start - 1].end
+            if (edge - onset < 1.2 or before < 2.4 or before > onset
+                    or _speaker(before - 2.4, before, tracks) != left
+                    or _speaker(edge + .2, edge + 3.2, tracks) != right):
+                break
+            if extractor is None:
+                extractor = _embedding_extractor()
+            old_voice = _embedding(extractor, samples, before - 2.4, before)
+            new_voice = _embedding(extractor, samples, edge + .2, edge + 3.2)
+            candidate = _embedding(extractor, samples, onset, edge)
+            # Similar voices or a mixed candidate are insufficient evidence to move words.
+            if (old_voice is not None and new_voice is not None and candidate is not None
+                    and old_voice @ new_voice <= .75
+                    and candidate @ new_voice - candidate @ old_voice >= .07):
+                labels[start:boundary] = [right] * (boundary - start)
+            break
+
+
 def speaker_segments(segments, tracks, language, samples=None):
     """Build timed display cues from word timestamps and diarized voice tracks."""
     words = [word for segment in segments for word in (segment.words or ())]
     labels = [_speaker(word.start, word.end, tracks) for word in words]
+    if samples is not None:
+        _recheck_intro_boundaries(words, labels, tracks, samples)
     if language == "de":
         # Recheck questionable track assignments before fixing boundary spillover.
         if samples is not None:

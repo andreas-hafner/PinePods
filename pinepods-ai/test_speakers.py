@@ -6,6 +6,40 @@ from speakers import _cannot_merge, _recheck_questions, _replace_intro, speaker_
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
+    def test_opening_sentence_moves_only_with_matching_voice_evidence(self):
+        import numpy as np
+
+        # The coarse tracks switch mid-sentence, after the actual turn at "Ja".
+        words = [Item(word=" Moin.", start=4.11, end=5.4),
+                 Item(word=" Schon", start=6.0, end=6.53),
+                 Item(word=" gemerkt.", start=6.53, end=6.91),
+                 Item(word=" Ja,", start=7.25, end=7.59),
+                 Item(word=" f\u00fcr", start=7.75, end=8.01),
+                 Item(word=" alle,", start=8.01, end=8.13),
+                 Item(word=" tagesaktuell", start=8.71, end=9.43),
+                 Item(word=" hier,", start=9.69, end=9.91),
+                 Item(word=" wir", start=10.05, end=10.31),
+                 Item(word=" sind", start=10.31, end=10.45)]
+        tracks = [("Speaker 2", [(4.1, 9.97)], [9.97]),
+                  ("Speaker 1", [(9.97, 20)], [20])]
+        old_voice = np.array([1.0, 0.0])
+        new_voice = np.array([0.0, 1.0])
+        mixed = np.array([2 ** -.5, 2 ** -.5])
+
+        for candidate, moves in ((new_voice, True), (old_voice, False), (mixed, False), (None, False)):
+            with self.subTest(moves=moves, candidate=candidate):
+                with patch("speakers._embedding_extractor"), patch(
+                    "speakers._embedding", side_effect=[old_voice, new_voice, candidate]
+                ):
+                    first, second = speaker_segments([Item(words=words)], tracks, "de", samples=object())
+                if moves:
+                    self.assertEqual(first["text"], "<v Speaker 2>Moin. Schon gemerkt.</v>")
+                    self.assertEqual(second["start"], 7.25)
+                    self.assertEqual(second["text"], "<v Speaker 1>Ja, f\u00fcr alle, tagesaktuell hier, wir sind</v>")
+                else:
+                    self.assertIn("Ja,", first["text"])
+                    self.assertEqual(second["start"], 10.05)
+
     def test_short_answer_starts_at_acknowledgment_after_speaker_change(self):
         # Use the timing pattern from the reported question and answer.
         question = [Item(word=" oder", start=67.96, end=68.08),
