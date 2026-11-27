@@ -224,6 +224,7 @@ pub struct TranscriptInlineProps {
 struct TranscriptCue {
     start: f64,
     end: f64,
+    speaker: Option<String>,
     text: String,
 }
 
@@ -243,7 +244,7 @@ fn parse_ts(s: &str) -> Option<f64> {
 /// clickable segments instead of an undifferentiated text blob (#790). Returns empty for content
 /// that has no cue timings (e.g. plain text / HTML), so callers can fall back to paragraphs.
 fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
-    let speaker_re = Regex::new(r"<v\s+[^>]*>").unwrap();
+    let speaker_re = Regex::new(r"<v[ \t]+([^<>\r\n]*)>").unwrap();
     let mut cues = Vec::new();
     let mut lines = content.lines().peekable();
     while let Some(line) = lines.next() {
@@ -252,11 +253,21 @@ fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
         let end = parse_ts(line[idx + 3..].split_whitespace().next().unwrap_or(""));
         let (Some(start), Some(end)) = (start, end) else { continue };
         let mut text_parts: Vec<String> = Vec::new();
+        let mut speaker = None;
         while let Some(peek) = lines.peek() {
             if peek.trim().is_empty() || peek.contains("-->") {
                 break;
             }
             let l = lines.next().unwrap();
+            if text_parts.is_empty() && speaker.is_none() {
+                speaker = speaker_re
+                    .captures(l.trim_start())
+                    .filter(|tag| tag.get(0).is_some_and(|m| m.start() == 0))
+                    .and_then(|tag| tag.get(1))
+                    .map(|name| name.as_str().trim())
+                    .filter(|name| !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control))
+                    .map(str::to_owned);
+            }
             let l = speaker_re.replace_all(l, "");
             let l = l.replace("</v>", "");
             let t = l.trim();
@@ -266,7 +277,7 @@ fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
         }
         let text = text_parts.join(" ");
         if !text.is_empty() {
-            cues.push(TranscriptCue { start, end, text });
+            cues.push(TranscriptCue { start, end, speaker, text });
         }
     }
     cues
@@ -583,7 +594,10 @@ pub fn transcript_inline(props: &TranscriptInlineProps) -> Html {
                                             <button class="ep-transcript-cue-ts" {onclick} title={i18n.t("episode.transcript_jump_here")}>
                                                 { format_time(start as i32) }
                                             </button>
-                                            <span class="ep-transcript-cue-text">{ highlight_terms(&cue.text, &find_terms) }</span>
+                                            <span class="ep-transcript-cue-text">
+                                                { cue.speaker.as_deref().map(|speaker| html! { <strong>{ speaker }{ ": " }</strong> }).unwrap_or_default() }
+                                                { highlight_terms(&cue.text, &find_terms) }
+                                            </span>
                                         </div>
                                     }
                                 }) }
@@ -3250,15 +3264,30 @@ mod transcript_tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
-    fn srt_and_vtt_cues_are_timed_and_speakers_removed() {
+    fn srt_and_vtt_cues_keep_optional_speaker_names() {
         let vtt = "WEBVTT\n\n00:00:01.500 --> 00:00:04.000\n<v Host>Welcome</v> back\nto the show\n\n1\n01:02:03,000 --> 01:02:05,000\nLater on\n";
         let cues = parse_transcript_cues(vtt);
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].start, 1.5);
         assert_eq!(cues[0].end, 4.0);
         assert_eq!(cues[0].text, "Welcome back to the show");
+        assert_eq!(cues[0].speaker.as_deref(), Some("Host"));
         assert_eq!(cues[1].start, 3723.0);
         assert_eq!(cues[1].text, "Later on");
+        assert_eq!(cues[1].speaker, None);
+    }
+
+    #[wasm_bindgen_test]
+    fn rejects_invalid_speaker_labels_without_losing_cue_text() {
+        let allowed = "Ä".repeat(80);
+        let too_long = "Ä".repeat(81);
+        let content = format!("00:00:00 --> 00:00:01\n<v {allowed}>First\n\n00:00:01 --> 00:00:02\n<v {too_long}>Second\n\n00:00:02 --> 00:00:03\nThird <v Guest>line\n");
+        let cues = parse_transcript_cues(&content);
+        assert_eq!(cues[0].speaker.as_deref(), Some(allowed.as_str()));
+        assert_eq!(cues[1].speaker, None);
+        assert_eq!(cues[1].text, "Second");
+        assert_eq!(cues[2].speaker, None);
+        assert_eq!(cues[2].text, "Third line");
     }
 
     #[wasm_bindgen_test]
