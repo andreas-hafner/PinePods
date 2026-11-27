@@ -10052,7 +10052,7 @@ body.search-takeover-open .drawer-icon { display: none; }
     overflow: hidden;
     clip-path: inset(50%);
 }
-.ep-transcript-speaker { display: block; }
+.ep-transcript-speaker { margin-inline-end: 8px; }
 
 /* Inline ad review (#790) */
 .ep-ad-review { margin-top: 14px; }
