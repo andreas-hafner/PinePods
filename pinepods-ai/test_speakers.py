@@ -7,19 +7,23 @@ from speakers import _cannot_merge, _recheck_questions, _replace_intro, speaker_
 
 class SpeakerSegmentsTest(unittest.TestCase):
     def test_short_answer_starts_at_acknowledgment_after_speaker_change(self):
+        # Use the timing pattern from the reported question and answer.
         question = [Item(word=" oder", start=67.96, end=68.08),
                     Item(word=" Gerrit?", start=68.08, end=68.34)]
         reply = [Item(word=" Ja,", start=69.03, end=69.39),
                  Item(word=" du", start=69.47, end=70.23),
                  Item(word=" hast", start=70.23, end=70.45),
-                 Item(word=" recht.", start=70.45, end=70.8)]
+                 Item(word=" eine", start=70.45, end=70.57),
+                 Item(word=" sch\u00f6ne", start=70.57, end=70.71),
+                 Item(word=" Folge", start=70.71, end=70.91),
+                 Item(word=" vorbereitet.", start=70.91, end=71.45)]
         tracks = [("Speaker 2", [(67, 70.23)], [70.23]),
-                  ("Speaker 1", [(70.23, 71)], [71])]
+                  ("Speaker 1", [(70.23, 72)], [72])]
         segments = [Item(words=question), Item(words=reply)]
 
         self.assertEqual(list(speaker_segments(segments, tracks, "de")), [
             {"start": 67.96, "end": 68.34, "text": "<v Speaker 2>oder Gerrit?</v>"},
-            {"start": 69.03, "end": 70.8, "text": "<v Speaker 1>Ja, du hast recht.</v>"},
+            {"start": 69.03, "end": 71.45, "text": "<v Speaker 1>Ja, du hast eine sch\u00f6ne Folge vorbereitet.</v>"},
         ])
         self.assertEqual(list(speaker_segments(segments, tracks, "en"))[1]["text"],
                          "<v Speaker 2>Ja, du</v>")

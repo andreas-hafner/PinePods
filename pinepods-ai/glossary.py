@@ -28,6 +28,7 @@ def parse_glossary(value):
 
 
 def hints_for_metadata(metadata, glossary):
+    # Prefer the series name in the album tag over the episode title.
     for field in ("album", "title"):
         if metadata.get(field):
             hints = glossary.get(_key(metadata[field]))
@@ -65,6 +66,7 @@ def refine_names(model, audio, segments, language, hints):
             key = token.casefold()
             candidates = [name for name in names if name[:4] == key[:4] and name != key
                           and abs(len(name) - len(key)) <= 3]
+            # Limit re-decoding work per episode and leave ambiguous matches alone.
             if len(candidates) != 1 or checked >= 24:
                 continue
             expected = candidates[0]
@@ -75,6 +77,7 @@ def refine_names(model, audio, segments, language, hints):
             checked += 1
             for decoded in retry:
                 for alternative in decoded.words or ():
+                    # A matching name elsewhere in the window is not evidence for this word.
                     if (alternative.word.strip().rstrip(".,!?;:").casefold() == expected
                             and alternative.start + offset < word.end + .55
                             and alternative.end + offset > word.start - .55

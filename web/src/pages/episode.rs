@@ -293,6 +293,8 @@ fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, Opt
     let mut heading = None;
     for (i, cue) in cues.iter().enumerate() {
         let mut label = cue.speaker.as_deref();
+        // Keep a short unlabeled cue in the surrounding block when both
+        // neighbors have the same speaker and there is no substantial gap.
         if label.is_none() && cue.end - cue.start <= 1.2 && i > 0 {
             if let Some(next) = cues.get(i + 1) {
                 let previous = &cues[i - 1];
@@ -313,6 +315,7 @@ fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, Opt
                 blocks.push((start..i, heading));
             }
             start = i;
+            // A paragraph break within the same turn does not repeat the label.
             heading = if changed && multiple { label } else { None };
             active = label;
         }

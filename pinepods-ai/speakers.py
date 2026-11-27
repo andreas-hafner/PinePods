@@ -41,6 +41,7 @@ def _intervals(model, samples, constrained):
 
 
 def _replace_intro(global_tracks, intro_tracks, cut):
+    """Match local voices one-to-one to episode voices using shared speech time."""
     associations = []
     for i, local in enumerate(intro_tracks):
         for j, global_spans in enumerate(global_tracks):
@@ -60,10 +61,12 @@ def _replace_intro(global_tracks, intro_tracks, cut):
 
 
 def diarize(samples):
+    """Return anonymous episode-wide labels and the time intervals for each voice."""
     model = _diarizer(os.environ["PINEPODS_AI_SPEAKER_SEGMENTATION"],
                       os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"])
     ordered = _intervals(model, samples, constrained=False)
     if len(samples) > 135 * 16000 and len(ordered) >= 2:
+        # Give the opening pass five seconds of context beyond the splice.
         intro = _intervals(model, samples[:125 * 16000], constrained=True)
         if len(intro) >= 2:
             ordered = _replace_intro(ordered, intro, 120)
@@ -308,11 +311,12 @@ def _recheck_questions(words, labels, tracks, samples):
 
 
 def _align_answer_prefixes(words, labels):
-    # A diarization boundary can lag into a short answer. Require an explicit
-    # question and a closely timed acknowledgment, subject, and matching verb.
+    """Move a German answer prefix to the voice identified at its verb."""
     for i in range(1, len(words) - 2):
         question, ack, subject, verb = words[i - 1:i + 3]
         question_label, ack_label, subject_label, verb_label = labels[i - 1:i + 3]
+        # Allow a pause after the question, but require continuous speech
+        # within the answer. Whisper can stretch a short word's time range.
         if (not verb_label or verb_label == question_label
                 or ack_label != question_label or subject_label != question_label
                 or not question.word.rstrip().endswith("?")
@@ -323,13 +327,16 @@ def _align_answer_prefixes(words, labels):
                 or verb.start - ack.start > 1.5):
             continue
         if verb.word.strip().rstrip(",.!?") in _VERBS["de"].get(subject.word.strip().capitalize(), ()):
+            # Preserve word timing and leave the question with its original voice.
             labels[i:i + 2] = [verb_label, verb_label]
 
 
 def speaker_segments(segments, tracks, language, samples=None):
+    """Build timed display cues from word timestamps and diarized voice tracks."""
     words = [word for segment in segments for word in (segment.words or ())]
     labels = [_speaker(word.start, word.end, tracks) for word in words]
     if language == "de":
+        # Recheck questionable track assignments before fixing boundary spillover.
         if samples is not None:
             _recheck_questions(words, labels, tracks, samples)
         _align_answer_prefixes(words, labels)

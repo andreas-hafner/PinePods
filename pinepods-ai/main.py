@@ -301,6 +301,7 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
             from faster_whisper import BatchedInferencePipeline
             from faster_whisper.audio import decode_audio
 
+            # Use the same 16 kHz waveform for word timings and speaker analysis.
             audio = decode_audio(path, sampling_rate=16000)
             segments_iter, info = BatchedInferencePipeline(model=model).transcribe(
                 audio, language=language, beam_size=BEAM_SIZE, word_timestamps=True,
