@@ -283,6 +283,45 @@ fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
     cues
 }
 
+fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, Option<&str>)> {
+    let first_label = cues.iter().find_map(|cue| cue.speaker.as_deref());
+    let multiple = cues.iter().filter_map(|cue| cue.speaker.as_deref())
+        .any(|label| Some(label) != first_label);
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    let mut active = None;
+    let mut heading = None;
+    for (i, cue) in cues.iter().enumerate() {
+        let mut label = cue.speaker.as_deref();
+        if label.is_none() && cue.end - cue.start <= 1.2 && i > 0 {
+            if let Some(next) = cues.get(i + 1) {
+                let previous = &cues[i - 1];
+                let surrounding = previous.speaker.as_deref();
+                if surrounding == next.speaker.as_deref()
+                    && cue.start - previous.end <= 0.4 && next.start - cue.end <= 0.4
+                {
+                    label = surrounding;
+                }
+            }
+        }
+        let changed = label != active;
+        let paragraph = i > start && cue.start - cues[start].start >= 35.0
+            && cues[i - 1].text.ends_with(['.', '!', '?']);
+        if i == 0 || changed || paragraph {
+            if i > start {
+                blocks.push((start..i, heading));
+            }
+            start = i;
+            heading = if changed && multiple { label } else { None };
+            active = label;
+        }
+    }
+    if start < cues.len() {
+        blocks.push((start..cues.len(), heading));
+    }
+    blocks
+}
+
 /// Fetches and renders a transcript's text directly (no modal chrome), so it
 /// can be shown inline inside the episode page's Transcript tab.
 #[function_component(TranscriptInline)]
@@ -577,28 +616,38 @@ pub fn transcript_inline(props: &TranscriptInlineProps) -> Html {
                             { jump_banner }
                             { find_bar }
                             <div class="ep-transcript-cues">
-                                { for cues.iter().enumerate().map(|(i, cue)| {
-                                    let is_ad = ad_ranges.iter().any(|(s, e)| cue.start < *e && cue.end > *s);
-                                    let start = cue.start;
-                                    let seek = seek.clone();
-                                    let onclick = Callback::from(move |e: MouseEvent| seek.emit((start, e)));
-                                    let cls = classes!(
-                                        "ep-transcript-cue",
-                                        is_ad.then_some("is-ad"),
-                                        (current_cue == Some(i)).then_some("is-current"),
-                                        (focus_cue == Some(i)).then_some("is-focus"),
-                                        (found_cue == Some(i)).then_some("is-found"),
-                                    );
+                                { for transcript_blocks(&cues).into_iter().map(|(range, speaker)| {
+                                    let first = range.start;
                                     html! {
-                                        <div class={cls} id={format!("ep-cue-{i}")} key={i}>
-                                            <button class="ep-transcript-cue-ts" {onclick} title={i18n.t("episode.transcript_jump_here")}>
-                                                { format_time(start as i32) }
-                                            </button>
-                                            <span class="ep-transcript-cue-text">
-                                                { cue.speaker.as_deref().map(|speaker| html! { <strong>{ speaker }{ ": " }</strong> }).unwrap_or_default() }
-                                                { highlight_terms(&cue.text, &find_terms) }
-                                            </span>
-                                        </div>
+                                    <div class="ep-transcript-block" key={first}>
+                                        { speaker.map(|speaker| html! { <strong class="ep-transcript-speaker">{ speaker }</strong> }).unwrap_or_default() }
+                                        { for range.map(|i| {
+                                            let cue = &cues[i];
+                                            let is_ad = ad_ranges.iter().any(|(s, e)| cue.start < *e && cue.end > *s);
+                                            let start = cue.start;
+                                            let seek = seek.clone();
+                                            let onclick = Callback::from(move |e: MouseEvent| seek.emit((start, e)));
+                                            let cls = classes!(
+                                                "ep-transcript-cue",
+                                                is_ad.then_some("is-ad"),
+                                                (i == first).then_some("is-block-first"),
+                                                (current_cue == Some(i)).then_some("is-current"),
+                                                (focus_cue == Some(i)).then_some("is-focus"),
+                                                (found_cue == Some(i)).then_some("is-found"),
+                                            );
+                                            html! {
+                                                <span class={cls} id={format!("ep-cue-{i}")} key={i}>
+                                                    <button class="ep-transcript-cue-ts" {onclick} title={i18n.t("episode.transcript_jump_here")}>
+                                                        { format_time(start as i32) }
+                                                    </button>
+                                                    <span class="ep-transcript-cue-text">
+                                                        { highlight_terms(&cue.text, &find_terms) }
+                                                    </span>
+                                                    { " " }
+                                                </span>
+                                            }
+                                        }) }
+                                    </div>
                                     }
                                 }) }
                             </div>
@@ -3260,7 +3309,7 @@ pub fn epsiode() -> Html {
 
 #[cfg(test)]
 mod transcript_tests {
-    use super::parse_transcript_cues;
+    use super::{parse_transcript_cues, transcript_blocks};
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -3288,6 +3337,15 @@ mod transcript_tests {
         assert_eq!(cues[1].text, "Second");
         assert_eq!(cues[2].speaker, None);
         assert_eq!(cues[2].text, "Third line");
+    }
+
+    #[wasm_bindgen_test]
+    fn speaker_headers_only_start_distinct_labeled_blocks() {
+        let content = "00:00:00 --> 00:00:01\n<v Host>One</v>\n\n00:00:01 --> 00:00:02\n<v Host>Two</v>\n\n00:00:02 --> 00:00:03\nUnknown\n\n00:00:03 --> 00:00:04\n<v Host>Three</v>\n\n00:00:04 --> 00:00:05\n<v Guest>Four</v>\n";
+        let cues = parse_transcript_cues(content);
+        assert_eq!(transcript_blocks(&cues), vec![(0..4, Some("Host")), (4..5, Some("Guest"))]);
+        assert_eq!(transcript_blocks(&cues[..4]), vec![(0..4, None)]);
+        assert_eq!(transcript_blocks(&cues[..3]), vec![(0..2, None), (2..3, None)]);
     }
 
     #[wasm_bindgen_test]

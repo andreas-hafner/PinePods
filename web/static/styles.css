@@ -10032,6 +10032,27 @@ body.search-takeover-open .drawer-icon { display: none; }
 }
 .ep-transcript-cue-ts:hover { text-decoration: underline; }
 .ep-transcript-cue-text { flex: 1; min-width: 0; color: var(--text-color); }
+.ep-transcript-block { padding: 4px 6px; overflow-wrap: anywhere; }
+.ep-transcript-block .ep-transcript-cue { display: inline; padding: 0; }
+.ep-transcript-block .ep-transcript-cue-ts { min-width: auto; margin-right: 8px; }
+.ep-transcript-block .ep-transcript-cue:not(.is-block-first) { position: relative; }
+.ep-transcript-block .ep-transcript-cue:not(.is-block-first) .ep-transcript-cue-ts {
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block-end: 100%;
+    z-index: 1;
+    padding: 0 4px;
+    margin: 0;
+    background: var(--background-color);
+    white-space: nowrap;
+}
+.ep-transcript-block .ep-transcript-cue:not(.is-block-first):not(:hover):not(:focus-within) .ep-transcript-cue-ts {
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
+.ep-transcript-speaker { display: block; }
 
 /* Inline ad review (#790) */
 .ep-ad-review { margin-top: 14px; }
