@@ -319,7 +319,7 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
             from speakers import diarize, speaker_segments
 
             yield json.dumps({"type": "progress", "progress": 0.99}) + "\n"
-            segments = list(speaker_segments(timed_segments, diarize(audio), info.language))
+            segments = list(speaker_segments(timed_segments, diarize(audio), info.language, audio))
 
         log.info("Transcribed %s in %.1fs (%d segments, lang=%s)",
                  path, time.time() - started, len(segments), info.language)

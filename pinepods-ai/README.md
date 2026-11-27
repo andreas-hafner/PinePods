@@ -95,7 +95,8 @@ install the `speakers` extra.
 With both paths configured, the regular transcription job (including
 **Regenerate with AI**) uses Whisper word timestamps to split captions
 by speaker. German sentence-start rules repair a narrow class of split
-sentence boundaries. Ambiguous audio may have no label. Labels are
+sentence boundaries and use voice embeddings to recheck short question/answer
+turns. Ambiguous audio may have no label. Labels are
 anonymous and local to the episode. This pass changes cue boundaries and
 does not re-decode the text. With the variables unset, the sidecar
 transcribes as before.

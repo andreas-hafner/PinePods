@@ -43,12 +43,29 @@ def diarize(samples):
             for i, spans in enumerate(ordered, 1)]
 
 
-def _merge_clusters(samples, tracks):
+def _embedding(extractor, samples, start, end):
     import numpy as np
+
+    stream = extractor.create_stream()
+    stream.accept_waveform(16000, samples[round(start * 16000):round(end * 16000)])
+    stream.input_finished()
+    if not extractor.is_ready(stream):
+        return None
+    vector = np.asarray(extractor.compute(stream))
+    return vector / max(1e-8, np.linalg.norm(vector))
+
+
+def _embedding_extractor():
     import sherpa_onnx as s
 
-    extractor = s.SpeakerEmbeddingExtractor(s.SpeakerEmbeddingExtractorConfig(
+    return s.SpeakerEmbeddingExtractor(s.SpeakerEmbeddingExtractorConfig(
         model=os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"], num_threads=2))
+
+
+def _merge_clusters(samples, tracks):
+    import numpy as np
+
+    extractor = _embedding_extractor()
     clusters = []
     for spans in tracks:
         vectors = []
@@ -57,13 +74,9 @@ def _merge_clusters(samples, tracks):
                 continue
             middle = (start + end) / 2
             radius = min((end - start) / 2, 2.4)
-            stream = extractor.create_stream()
-            stream.accept_waveform(16000, samples[round((middle - radius) * 16000):
-                                                  round((middle + radius) * 16000)])
-            stream.input_finished()
-            if extractor.is_ready(stream):
-                value = np.asarray(extractor.compute(stream))
-                vectors.append(value / max(1e-8, np.linalg.norm(value)))
+            value = _embedding(extractor, samples, middle - radius, middle + radius)
+            if value is not None:
+                vectors.append(value)
         if vectors:
             center = np.mean(vectors, axis=0)
             clusters.append((spans, center / max(1e-8, np.linalg.norm(center))))
@@ -140,7 +153,81 @@ def _cue_text(text):
     return " ".join(text.splitlines()).strip().replace("<", "\u2039").replace(">", "\u203a")
 
 
-def speaker_segments(segments, tracks, language):
+def _question_candidates(words):
+    """Find a pause between a short question and an explicit answer."""
+    for i, (question, answer) in enumerate(zip(words, words[1:])):
+        if not question.word.rstrip().endswith("?"):
+            continue
+        if answer.word.strip().rstrip(",.!?").casefold() not in {"ja", "nein"}:
+            continue
+        if not .25 <= answer.start - question.end <= 2:
+            continue
+        first = i
+        while first and question.end - words[first - 1].start <= 5:
+            previous = words[first - 1]
+            if previous.word.rstrip().endswith((".", "!", "?")) or words[first].start - previous.end > .75:
+                break
+            first -= 1
+        if 1.2 <= question.end - words[first].start <= 5:
+            yield first, i + 1
+
+
+def _recheck_questions(words, labels, tracks, samples):
+    import numpy as np
+
+    extractor = _embedding_extractor()
+    corrected = 0
+    for first, reply in _question_candidates(words):
+        start, question_end = words[first].start, words[reply - 1].end
+        answer_start = words[reply].start
+        if any(label is not None and label != labels[reply] for label in labels[first:reply]):
+            continue
+        # Use the sustained voice after the answer, since a short acknowledgment can be unlabeled.
+        answer_label = _speaker(answer_start + .5, answer_start + 2, tracks)
+        if answer_label is None:
+            continue
+
+        refs = {}
+        for label, spans, _ in tracks:
+            windows = []
+            if label == answer_label:
+                for a, b in spans:
+                    edge = max(a, answer_start + 3)
+                    while edge + 4 <= b and edge < answer_start + 24 and len(windows) < 3:
+                        windows.append((edge, edge + 4))
+                        edge += 4
+            else:
+                for a, b in reversed(spans):
+                    edge = min(b, start - .25)
+                    while edge - 4 >= a and edge > start - 24 and len(windows) < 3:
+                        windows.append((edge - 4, edge))
+                        edge -= 4
+            points = [value for a, b in windows
+                      if (value := _embedding(extractor, samples, a, b)) is not None]
+            if len(points) >= 2:
+                center = np.mean(points, axis=0)
+                refs[label] = center / max(1e-8, np.linalg.norm(center))
+        if answer_label not in refs or len(refs) < 2:
+            continue
+        question = _embedding(extractor, samples, start, question_end)
+        answer = _embedding(extractor, samples, answer_start, answer_start + 2.3)
+        if question is None or answer is None:
+            continue
+        best = max(refs, key=lambda label: float(question @ refs[label]))
+        if (best != answer_label and question @ refs[best] - question @ refs[answer_label] >= .07
+                and question @ refs[best] - question @ answer >= .07):
+            labels[first:reply] = [best] * (reply - first)
+            corrected += 1
+    if corrected:
+        logging.getLogger(__name__).info("Rechecked %d question/answer speaker boundaries", corrected)
+
+
+def speaker_segments(segments, tracks, language, samples=None):
+    words = [word for segment in segments for word in (segment.words or ())]
+    labels = [_speaker(word.start, word.end, tracks) for word in words]
+    if language == "de" and samples is not None:
+        _recheck_questions(words, labels, tracks, samples)
+    labels = iter(labels)
     # Keep the original text and timing for segments where Whisper supplied no words.
     groups = []
     for segment in segments:
@@ -150,7 +237,7 @@ def speaker_segments(segments, tracks, language):
         current = []
         active = None
         for word in segment.words:
-            label = _speaker(word.start, word.end, tracks)
+            label = next(labels)
             if current and (label != active or word.start - current[-1].end > .75
                             or word.start - current[0].start >= 7):
                 groups.append((active, current))

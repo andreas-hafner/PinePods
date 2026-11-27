@@ -1,7 +1,8 @@
 from types import SimpleNamespace as Item
 import unittest
+from unittest.mock import patch
 
-from speakers import speaker_segments
+from speakers import _recheck_questions, speaker_segments
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
@@ -27,6 +28,30 @@ class SpeakerSegmentsTest(unittest.TestCase):
         tracks = [("Speaker 1", [(0, 1)], [1]), ("Speaker 2", [(0, 1)], [1])]
         result, = speaker_segments([segment], tracks, "de")
         self.assertEqual(result["text"], "\u2039v Forged\u203a --\u203a")
+
+    def test_question_requires_acoustic_evidence_for_a_different_speaker(self):
+        import numpy as np
+
+        words = [Item(word=" Oder", start=12, end=13),
+                 Item(word="?", start=13, end=14),
+                 Item(word=" Ja,", start=14.5, end=15)]
+        tracks = [("Speaker 1", [(0, 11)], [11]),
+                  ("Speaker 2", [(12, 30)], [30])]
+        old_voice = np.array([1.0, 0.0])
+        current_voice = np.array([0.0, 1.0])
+        labels = ["Speaker 2"] * 3
+
+        def embedding(_, samples, start, end):
+            return old_voice if end <= 14 else current_voice
+
+        with patch("speakers._embedding_extractor"), patch("speakers._embedding", side_effect=embedding):
+            _recheck_questions(words, labels, tracks, None)
+        self.assertEqual(labels, ["Speaker 1", "Speaker 1", "Speaker 2"])
+
+        labels = ["Speaker 2"] * 3
+        with patch("speakers._embedding_extractor"), patch("speakers._embedding", return_value=current_voice):
+            _recheck_questions(words, labels, tracks, None)
+        self.assertEqual(labels, ["Speaker 2"] * 3)
 
     def test_no_word_timestamps_keeps_segment(self):
         segment = Item(words=None, text=" Existing text ", start=0, end=1)
