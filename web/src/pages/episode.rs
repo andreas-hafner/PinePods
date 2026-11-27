@@ -21,7 +21,8 @@ use crate::requests::pod_req::{
     call_remove_downloaded_episode, call_remove_queued_episode, call_remove_saved_episode,
     call_save_episode, DownloadEpisodeRequest, EpisodeRequest, FetchPodcasting2DataRequest,
     MarkEpisodeCompletedRequest, QueuePodcastRequest, SavePodcastRequest, Transcript,
-    call_get_ai_status, call_get_episode_transcript, call_transcribe_episode, StoredTranscript,
+    call_get_ai_status, call_get_episode_transcript, call_get_transcription_task_status,
+    call_transcribe_episode, StoredTranscript, TranscriptionTaskStatus,
     call_export_episode_transcript,
     call_get_episode_skip_segments, SkipSegment, AdAudio, call_get_ai_status_full, call_detect_ads, call_adjust_ad_segment_review,
     AdSegmentReviewRequest,
@@ -929,6 +930,93 @@ enum EpisodeTab {
     People,
 }
 
+fn is_feed_transcript(transcript: &Transcript) -> bool {
+    !transcript.url.starts_with("pinepods-internal://transcript/")
+}
+
+fn transcript_running(transcript: Option<&StoredTranscript>) -> bool {
+    matches!(transcript.map(|t| t.status.as_str()), Some("pending" | "running"))
+}
+
+#[hook]
+fn use_episode_transcript_status(
+    episode_id: i32,
+    user_id: Option<i32>,
+    server_name: String,
+    api_key: String,
+) -> (UseStateHandle<Option<StoredTranscript>>, UseStateHandle<Option<String>>) {
+    let task_id = use_state(|| None::<String>);
+    let transcript = use_state(|| None);
+    let current_task = (*task_id).clone();
+    let running = current_task.is_none() && transcript_running(transcript.as_ref());
+    let status = transcript.clone();
+    let tracked_task = task_id.clone();
+    use_effect_with((episode_id, user_id, server_name, api_key, running, current_task), move |deps| {
+        let (episode_id, user_id, server_name, api_key, running, mut current_task) = deps.clone();
+        let active = Rc::new(std::cell::Cell::new(true));
+        if let Some(user_id) = user_id.filter(|_| !server_name.is_empty() && !api_key.is_empty()) {
+            let active = active.clone();
+            let transcript_key = Some(api_key.clone());
+            let deps_had_task = current_task.is_some();
+            spawn_local(async move {
+                while active.get() {
+                    if let Some(id) = current_task.as_deref() {
+                        // The task starts before an existing transcript can be replaced.
+                        let task = call_get_transcription_task_status(&server_name, &api_key, id).await;
+                        if !active.get() {
+                            break;
+                        }
+                        match task {
+                            Ok(Some(TranscriptionTaskStatus::Failed)) => {
+                                status.set(Some(transcript_with_status("failed")));
+                                break;
+                            }
+                            Ok(Some(TranscriptionTaskStatus::Complete) | None) => current_task = None,
+                            _ => {
+                                gloo_timers::future::TimeoutFuture::new(3_000).await;
+                                continue;
+                            }
+                        }
+                    }
+                    let result = call_get_episode_transcript(&server_name, &transcript_key, user_id, episode_id).await;
+                    // Navigation or a new job invalidates outstanding status requests.
+                    if !active.get() {
+                        break;
+                    }
+                    match result {
+                        Ok(value) => {
+                            let keep_polling = transcript_running(value.as_ref());
+                            status.set(value);
+                            if !keep_polling {
+                                if deps_had_task {
+                                    tracked_task.set(None);
+                                }
+                                break;
+                            }
+                        }
+                        Err(_) if !running && !deps_had_task => break,
+                        Err(_) => {}
+                    }
+                    gloo_timers::future::TimeoutFuture::new(3_000).await;
+                }
+            });
+        }
+        move || active.set(false)
+    });
+    (transcript, task_id)
+}
+
+fn transcript_with_status(status: &str) -> StoredTranscript {
+    StoredTranscript {
+        source: "generated".into(),
+        language: None,
+        model: None,
+        status: status.into(),
+        full_text: None,
+        segments: None,
+    }
+}
+
 /// Build the internal `Transcript` entry that renders a stored AI transcript through the same
 /// pipeline as feed transcripts (the backend resolves this URL to SRT).
 fn ai_transcript_entry(episode_id: i32) -> Transcript {
@@ -949,25 +1037,20 @@ fn spawn_transcribe(
     episode_id: i32,
     submitting: UseStateHandle<bool>,
     transcript: UseStateHandle<Option<StoredTranscript>>,
+    task_id: UseStateHandle<Option<String>>,
     started_msg: String,
     error_msg: String,
 ) {
-    // Regenerating replaces a finished transcript, which the server only does when forced.
-    let force = transcript.as_ref().is_some_and(|t| t.status == "complete");
+    // A failed regeneration may leave the previous complete transcript on the server.
+    let force = task_id.is_some() || transcript.as_ref().is_some_and(|t| t.status == "complete");
     submitting.set(true);
     wasm_bindgen_futures::spawn_local(async move {
         match call_transcribe_episode(&server_name, &api_key, episode_id, user_id, force).await {
-            Ok(_) => {
+            Ok(id) => {
                 Dispatch::<NotificationState>::global()
                     .reduce_mut(|s| s.info_message = Some(started_msg));
-                transcript.set(Some(StoredTranscript {
-                    source: "generated".to_string(),
-                    language: None,
-                    model: None,
-                    status: "running".to_string(),
-                    full_text: None,
-                    segments: None,
-                }));
+                task_id.set(Some(id));
+                transcript.set(Some(transcript_with_status("running")));
             }
             Err(e) => {
                 Dispatch::<NotificationState>::global()
@@ -1011,29 +1094,13 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
     let (app, _) = use_store::<AppState>();
     let user_id = app.user_details.as_ref().map(|ud| ud.UserID);
 
-    let ai_transcript = use_state(|| Option::<StoredTranscript>::None);
+    let (ai_transcript, transcription_task) = use_episode_transcript_status(
+        props.episode_id, user_id, props.server_name.clone(), props.api_key.clone(),
+    );
     // None until the listener picks a source.
     let selected = use_state(|| Option::<usize>::None);
     let submitting = use_state(|| false);
     let episode_id = props.episode_id;
-
-    // Load any stored AI transcript for this episode.
-    {
-        let ai_transcript = ai_transcript.clone();
-        let server_name = props.server_name.clone();
-        let api_key = props.api_key.clone();
-        use_effect_with((episode_id, user_id), move |(episode_id, user_id)| {
-            let episode_id = *episode_id;
-            if let Some(user_id) = *user_id {
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(t) = call_get_episode_transcript(&server_name, &Some(api_key), user_id, episode_id).await {
-                        ai_transcript.set(t);
-                    }
-                });
-            }
-            || ()
-        });
-    }
 
     // Load detected ad segments for inline review + transcript highlighting (#790), and which
     // audio copy they were found on.
@@ -1084,11 +1151,12 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
 
     let status = ai_transcript.as_ref().map(|t| t.status.clone());
     let ai_complete = status.as_deref() == Some("complete");
-    let is_running = matches!(status.as_deref(), Some("running") | Some("pending"));
+    let is_running = transcript_running(ai_transcript.as_ref());
+    let failed = status.as_deref() == Some("failed");
 
     // Assemble selectable sources: built-in feed transcript(s) + the AI one (if complete).
     let mut sources: Vec<(String, Transcript)> = Vec::new();
-    for t in &props.feed_transcripts {
+    for t in props.feed_transcripts.iter().filter(|t| is_feed_transcript(t)) {
         let label = t
             .language
             .clone()
@@ -1105,13 +1173,17 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         let api_key = props.api_key.clone();
         let submitting = submitting.clone();
         let ai_transcript = ai_transcript.clone();
+        let transcription_task = transcription_task.clone();
+        let selected = selected.clone();
+        let ai_source_index = props.feed_transcripts.iter().filter(|t| is_feed_transcript(t)).count();
         let started = i18n.t("episode.transcription_started").to_string();
         let err = i18n.t("episode.transcription_start_error").to_string();
         Callback::from(move |_: MouseEvent| {
             if let Some(user_id) = user_id {
+                selected.set(Some(ai_source_index));
                 spawn_transcribe(
                     server_name.clone(), Some(api_key.clone()), user_id, episode_id,
-                    submitting.clone(), ai_transcript.clone(), started.clone(), err.clone(),
+                    submitting.clone(), ai_transcript.clone(), transcription_task.clone(), started.clone(), err.clone(),
                 );
             }
         })
@@ -1140,6 +1212,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
     let content = if let Some((_, t)) = sources.get(sel_idx) {
         html! {
             <TranscriptInline
+                key={t.url.clone()}
                 transcripts={vec![t.clone()]}
                 server_name={props.server_name.clone()}
                 api_key={props.api_key.clone()}
@@ -1155,10 +1228,10 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
     };
 
     // Generate / regenerate action (only when the AI sidecar is connected).
-    let action = if !props.ai_available {
+    let action = if is_running {
+        html! { <p role="status" class="ep-ai-transcript-status ep-transcript-gen">{ i18n.t("episode.transcribing") }</p> }
+    } else if !props.ai_available {
         html! {}
-    } else if is_running {
-        html! { <p class="ep-ai-transcript-status ep-transcript-gen">{ i18n.t("episode.transcribing") }</p> }
     } else {
         let (icon, label) = if *submitting {
             ("ph-circle-notch", i18n.t("episode.transcribe_starting"))
@@ -1173,11 +1246,6 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
             </button>
         }
     };
-
-    // Nothing to show at all (no transcript and can't generate) — render empty.
-    if sources.is_empty() && !props.ai_available {
-        return html! {};
-    }
 
     // Ad detection (#790): manual trigger + per-user confirm/deny of detected ads. Ads that are
     // inserted dynamically differ between copies of an episode, so detecting on a fresh stream
@@ -1353,6 +1421,11 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
             { selector }
             { content }
             { download }
+            { if failed {
+                html! { <p role="status" class="ep-ai-transcript-status">{ i18n.t("episode.transcription_failed") }</p> }
+            } else if ai_complete {
+                html! { <p role="status" class="ep-ai-transcript-status">{ i18n.t("episode.transcription_complete") }</p> }
+            } else { html! {} } }
             { action }
             { detect_action }
             { detect_choice_panel }
@@ -1466,32 +1539,18 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
     let (app, _) = use_store::<AppState>();
     let user_id = app.user_details.as_ref().map(|ud| ud.UserID);
 
-    let ai_transcript = use_state(|| Option::<StoredTranscript>::None);
+    let (ai_transcript, transcription_task) = use_episode_transcript_status(
+        props.episode_id, user_id, props.server_name.clone(), props.api_key.clone(),
+    );
     let submitting = use_state(|| false);
     let episode_id = props.episode_id;
 
-    {
-        let ai_transcript = ai_transcript.clone();
-        let server_name = props.server_name.clone();
-        let api_key = props.api_key.clone();
-        use_effect_with((episode_id, user_id), move |(episode_id, user_id)| {
-            let episode_id = *episode_id;
-            if let Some(user_id) = *user_id {
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(t) = call_get_episode_transcript(&server_name, &Some(api_key), user_id, episode_id).await {
-                        ai_transcript.set(t);
-                    }
-                });
-            }
-            || ()
-        });
-    }
-
     let status = ai_transcript.as_ref().map(|t| t.status.clone());
     let ai_complete = status.as_deref() == Some("complete");
-    let is_running = matches!(status.as_deref(), Some("running") | Some("pending"));
+    let is_running = transcript_running(ai_transcript.as_ref());
+    let failed = status.as_deref() == Some("failed");
 
-    if !props.ai_available && !ai_complete {
+    if !props.ai_available && !ai_complete && !is_running && !failed {
         return html! {};
     }
 
@@ -1500,13 +1559,14 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
         let api_key = props.api_key.clone();
         let submitting = submitting.clone();
         let ai_transcript = ai_transcript.clone();
+        let transcription_task = transcription_task.clone();
         let started = i18n.t("episode.transcription_started").to_string();
         let err = i18n.t("episode.transcription_start_error").to_string();
         Callback::from(move |_: MouseEvent| {
             if let Some(user_id) = user_id {
                 spawn_transcribe(
                     server_name.clone(), Some(api_key.clone()), user_id, episode_id,
-                    submitting.clone(), ai_transcript.clone(), started.clone(), err.clone(),
+                    submitting.clone(), ai_transcript.clone(), transcription_task.clone(), started.clone(), err.clone(),
                 );
             }
         })
@@ -1534,8 +1594,13 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
                     </>
                 }
             } else { html! {} } }
+            { if failed {
+                html! { <p role="status" class="ep-ai-transcript-status">{ i18n.t("episode.transcription_failed") }</p> }
+            } else if ai_complete {
+                html! { <p role="status" class="ep-ai-transcript-status">{ i18n.t("episode.transcription_complete") }</p> }
+            } else { html! {} } }
             { if is_running {
-                html! { <p class="ep-ai-transcript-status">{ i18n.t("episode.transcribing") }</p> }
+                html! { <p role="status" class="ep-ai-transcript-status">{ i18n.t("episode.transcribing") }</p> }
             } else if props.ai_available {
                 let (icon, label) = if *submitting {
                     ("ph-circle-notch", i18n.t("episode.transcribe_starting"))
@@ -1643,17 +1708,19 @@ pub fn epsiode() -> Html {
     let ai_available = use_state(|| false);
     {
         let ai_available = ai_available.clone();
-        let server_name = server_name.clone();
-        let api_key = api_key.clone();
-        use_effect_with((), move |_| {
-            if let (Some(server_name), Some(api_key)) = (server_name, api_key) {
+        use_effect_with((server_name.clone(), api_key.clone()), move |(server_name, api_key)| {
+            let active = Rc::new(std::cell::Cell::new(true));
+            if let (Some(server_name), Some(api_key)) = (server_name.clone(), api_key.clone()) {
+                let active = active.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Ok(up) = call_get_ai_status(&server_name, &api_key).await {
-                        ai_available.set(up);
+                        if active.get() {
+                            ai_available.set(up);
+                        }
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -1700,12 +1767,17 @@ pub fn epsiode() -> Html {
     // gets podcast 2.0 data from server. Not available for youtube episodes
     let setup_podcast_2_data = {
         let (_, audio_dispatch) = use_store::<UIState>();
-        let user_id = user_id.clone().unwrap();
-        let api_key = api_key.clone().unwrap();
-        let server_name = server_name.clone().unwrap();
+        let user_id = user_id.clone();
+        let api_key = api_key.clone();
+        let server_name = server_name.clone();
         let ep_2_loading = ep_2_loading.clone();
 
         move |episode_id: i32| {
+            let (Some(user_id), Some(api_key), Some(server_name)) =
+                (user_id, api_key.clone(), server_name.clone())
+            else {
+                return;
+            };
             // Use fetched_episode_id directly since we already have it
             let chap_request = FetchPodcasting2DataRequest {
                 episode_id: episode_id,
@@ -1834,7 +1906,7 @@ pub fn epsiode() -> Html {
     };
 
     let get_episode_from_params = {
-        let server_name = server_name.clone().unwrap();
+        let server_name = server_name.clone();
         let api_key = api_key.clone().flatten();
         let page_state = page_state.setter();
         let window = web_sys::window().expect("Window should exist");
@@ -1845,6 +1917,7 @@ pub fn epsiode() -> Html {
               audio_url: &str,
               podcast_index_id: i32,
               is_youtube: bool| {
+            let Some(server_name) = server_name else { return };
             let title = title.to_string();
             let episode_url = podcast_url.to_string();
             let audio_url = audio_url.to_string();
@@ -1918,7 +1991,7 @@ pub fn epsiode() -> Html {
         let server_name = server_name.clone();
         let api_key = api_key.clone();
         // Depend on the query key too so switching episodes on the same route re-fetches.
-        use_effect_with((server_name.clone(), ep_query_key.clone()), move |_| {
+        use_effect_with((server_name.clone(), api_key.clone(), user_id, ep_query_key.clone()), move |_| {
             let window = web_sys::window().expect("no global window exists");
             let search_params = window.location().search().unwrap();
             let url_params = UrlSearchParams::new_with_str(&search_params).unwrap();
@@ -2883,9 +2956,11 @@ pub fn epsiode() -> Html {
 
                                     // ── Transcript (built-in + AI, #726) ──
                                     { {
-                                        let feed = audio_state.episode_page_transcript.clone().unwrap_or_default();
+                                        let sources = audio_state.episode_page_transcript.clone().unwrap_or_default();
+                                        let show_transcript = !sources.is_empty() || *ai_available;
+                                        let feed: Vec<_> = sources.into_iter().filter(is_feed_transcript).collect();
                                         let has_feed = !feed.is_empty();
-                                        if has_feed || *ai_available {
+                                        if show_transcript {
                                             // Opens the shared transcript modal with the chosen source(s).
                                             let on_view = Callback::from(move |sources: Vec<Transcript>| {
                                                 Dispatch::<EpisodeDetailState>::global().reduce_mut(move |s| {
@@ -2910,6 +2985,7 @@ pub fn epsiode() -> Html {
                                                         }
                                                     } else { html! {} } }
                                                     <MobileTranscriptActions
+                                                        key={episode.episodeid}
                                                         episode_id={episode.episodeid}
                                                         server_name={server_name.clone().unwrap_or_default()}
                                                         api_key={api_key.clone().unwrap_or_default().unwrap_or_default()}
@@ -3210,6 +3286,7 @@ pub fn epsiode() -> Html {
                                                 },
                                                 EpisodeTab::Transcript => html! {
                                                     <TranscriptTab
+                                                        key={episode.episodeid}
                                                         episode_id={episode.episodeid}
                                                         feed_transcripts={audio_state.episode_page_transcript.clone().unwrap_or_default()}
                                                         server_name={server_name.clone().unwrap_or_default()}
@@ -3313,8 +3390,29 @@ pub fn epsiode() -> Html {
 
 #[cfg(test)]
 mod transcript_tests {
-    use super::{parse_transcript_cues, transcript_blocks};
+    use super::{
+        is_feed_transcript, parse_transcript_cues, transcript_blocks, transcript_running,
+        transcript_with_status, Transcript,
+    };
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn internal_transcript_is_gated_by_job_status_even_with_a_feed_language() {
+        let mut entry = Transcript {
+            url: "pinepods-internal://transcript/3".into(),
+            mime_type: "text/vtt".into(),
+            language: Some("de".into()),
+            rel: Some("captions".into()),
+        };
+        assert!(!is_feed_transcript(&entry));
+        entry.url = "https://example.com/feed-transcript.vtt".into();
+        assert!(is_feed_transcript(&entry));
+        assert!(transcript_running(Some(&transcript_with_status("pending"))));
+        assert!(transcript_running(Some(&transcript_with_status("running"))));
+        assert!(!transcript_running(Some(&transcript_with_status("complete"))));
+        assert!(!transcript_running(Some(&transcript_with_status("failed"))));
+        assert!(!transcript_running(None));
+    }
 
     #[wasm_bindgen_test]
     fn srt_and_vtt_cues_keep_optional_speaker_names() {

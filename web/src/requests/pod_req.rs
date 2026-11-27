@@ -3777,7 +3777,7 @@ pub async fn call_transcribe_episode(
     episode_id: i32,
     user_id: i32,
     force: bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let url = format!("{}/api/data/transcribe_episode", server_name);
     let api_key_ref = api_key
         .as_deref()
@@ -3790,13 +3790,52 @@ pub async fn call_transcribe_episode(
         .send()
         .await?;
     if response.ok() {
-        Ok(())
+        #[derive(Deserialize)]
+        struct Response {
+            task_id: String,
+        }
+        Ok(response.json::<Response>().await?.task_id)
     } else {
         let error_text = response
             .text()
             .await
             .unwrap_or_else(|_| "Failed to read error message".to_string());
         Err(Error::msg(format!("Failed to start transcription: {}", error_text)))
+    }
+}
+
+#[derive(Deserialize)]
+pub enum TranscriptionTaskStatus {
+    #[serde(rename = "PENDING")]
+    Pending,
+    #[serde(rename = "DOWNLOADING")]
+    Running,
+    #[serde(rename = "SUCCESS")]
+    Complete,
+    #[serde(rename = "FAILED")]
+    Failed,
+}
+
+pub async fn call_get_transcription_task_status(
+    server_name: &str,
+    api_key: &str,
+    task_id: &str,
+) -> Result<Option<TranscriptionTaskStatus>, Error> {
+    #[derive(Deserialize)]
+    struct Response {
+        status: TranscriptionTaskStatus,
+    }
+    let task_id = js_sys::encode_uri_component(task_id);
+    let response = Request::get(&format!("{}/api/tasks/{}", server_name, task_id))
+        .header("Api-Key", api_key)
+        .send()
+        .await?;
+    if response.ok() {
+        Ok(Some(response.json::<Response>().await?.status))
+    } else if response.status() == 404 {
+        Ok(None)
+    } else {
+        Err(Error::msg(format!("Task status request failed: {}", response.status())))
     }
 }
 
@@ -3863,7 +3902,7 @@ pub async fn call_get_episode_transcript(
         let data: EpisodeTranscriptResponse = response.json().await?;
         Ok(data.transcript)
     } else {
-        Ok(None)
+        Err(Error::msg(format!("Transcript status request failed: {}", response.status())))
     }
 }
 
