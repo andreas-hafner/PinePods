@@ -100,3 +100,17 @@ turns. Ambiguous audio may have no label. Labels are
 anonymous and local to the episode. This pass changes cue boundaries and
 does not re-decode the text. With the variables unset, the sidecar
 transcribes as before.
+
+### Optional Whisper glossary
+
+Set `PINEPODS_AI_GLOSSARY` to a JSON object mapping a podcast's embedded
+audio album or title to a list of spelling hints. For example:
+
+```json
+{"A Podcast": ["Example Name", "Example Product"]}
+```
+
+Matching is case insensitive and uses the entire album or title.
+Episodes without a matching tag receive no hints. The hints go into
+Whisper's decoding through the normal transcription flow, including
+**Regenerate with AI**. They do not affect anonymous speaker labels.

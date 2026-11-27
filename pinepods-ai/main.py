@@ -41,6 +41,8 @@ from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from glossary import audio_hints, parse_glossary
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("pinepods-ai")
 
@@ -49,6 +51,7 @@ MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
 DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
+WHISPER_GLOSSARY = parse_glossary(os.getenv("PINEPODS_AI_GLOSSARY", "{}"))
 # Where downloaded model files live (GGUFs + whisper cache). Mount a volume here.
 MODELS_DIR = os.path.realpath(os.getenv("PINEPODS_AI_MODELS_DIR", os.getenv("HF_HOME", "/models")))
 # Default local LLM (GGUF filename under MODELS_DIR) if a request doesn't name one.
@@ -288,6 +291,9 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
     started = time.time()
     log.info("Transcribing %s (model=%s)", path, model_name)
     try:
+        hints = audio_hints(path, WHISPER_GLOSSARY)
+        if hints:
+            log.info("Using configured glossary for transcription")
         speaker_enabled = bool(os.getenv("PINEPODS_AI_SPEAKER_SEGMENTATION"))
         if speaker_enabled:
             if not os.getenv("PINEPODS_AI_SPEAKER_EMBEDDING"):
@@ -298,10 +304,10 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
             audio = decode_audio(path, sampling_rate=16000)
             segments_iter, info = BatchedInferencePipeline(model=model).transcribe(
                 audio, language=language, beam_size=BEAM_SIZE, word_timestamps=True,
-                vad_filter=True, batch_size=8 if DEVICE == "cuda" else 1,
+                vad_filter=True, hotwords=hints, batch_size=8 if DEVICE == "cuda" else 1,
             )
         else:
-            segments_iter, info = model.transcribe(path, language=language, beam_size=BEAM_SIZE)
+            segments_iter, info = model.transcribe(path, language=language, beam_size=BEAM_SIZE, hotwords=hints)
         total = float(info.duration or 0.0)
         segments: list[dict] = []
         text_parts: list[str] = []

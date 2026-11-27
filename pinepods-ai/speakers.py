@@ -62,6 +62,21 @@ def _embedding_extractor():
         model=os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"], num_threads=2))
 
 
+def _cannot_merge(left, right):
+    """Strong overlapping intervals are evidence for two distinct voices."""
+    i = j = 0
+    while i < len(left) and j < len(right):
+        a, b = left[i]
+        c, d = right[j]
+        if min(b, d) - max(a, c) >= 1:
+            return True
+        if b < d:
+            i += 1
+        else:
+            j += 1
+    return False
+
+
 def _merge_clusters(samples, tracks):
     import numpy as np
 
@@ -84,23 +99,61 @@ def _merge_clusters(samples, tracks):
         return []
     vectors = np.stack([center for _, center in clusters])
     similarities = vectors @ vectors.T
+    incompatible = {(i, j) for i, (left, _) in enumerate(clusters)
+                    for j, (right, _) in enumerate(clusters[:i]) if _cannot_merge(left, right)}
     groups = [[i] for i in range(len(clusters))]
     while len(groups) > 1:
-        score, a, b = max((float(similarities[np.ix_(left, right)].mean()), i, j)
-                          for i, left in enumerate(groups) for j, right in enumerate(groups[:i]))
+        score, a, b = max(((float(similarities[np.ix_(left, right)].mean()), i, j)
+                          for i, left in enumerate(groups) for j, right in enumerate(groups[:i])
+                          if not any((max(x, y), min(x, y)) in incompatible for x in left for y in right)),
+                         default=(0.0, 0, 0))
         if score < .65:
             break
         groups[b].extend(groups.pop(a))
-    result = []
+    sustained, fragments = [], []
     for group in groups:
+        spans = sorted(span for index in group for span in clusters[index][0])
+        if sum(end - start for start, end in spans) >= 8:
+            center = vectors[group].mean(axis=0)
+            sustained.append((spans, center / max(1e-8, np.linalg.norm(center))))
+        else:
+            fragments.extend(spans)
+    # Short fragments often contain an opening line or a brief interjection.
+    # Compare to nearby, sustained speech before dropping a distinct cluster.
+    recovered = 0
+    for start, end in fragments:
+        if end - start < 1.1 or len(sustained) < 2:
+            continue
+        sample = _embedding(extractor, samples, start, min(end, start + 4))
+        if sample is None:
+            continue
+        scores = []
+        for index, (spans, center) in enumerate(sustained):
+            closest = sorted(
+                ((min(abs(a - end), abs(b - start)), a, b) for a, b in spans
+                 if b - a >= 3 and (b <= start or a >= end)),
+            )[:3]
+            refs = [value for distance, a, b in closest if distance <= 95
+                    for x, y in [(max(a, b - 4), b) if b <= start else (a, min(b, a + 4))]
+                    if (value := _embedding(extractor, samples, x, y)) is not None]
+            if refs:
+                center = np.mean(refs, axis=0)
+                center /= max(1e-8, np.linalg.norm(center))
+            scores.append((float(sample @ center), index))
+        scores.sort(reverse=True)
+        if scores[0][0] >= .41 and scores[0][0] - scores[1][0] >= .065:
+            sustained[scores[0][1]][0].append((start, end))
+            recovered += 1
+    logging.getLogger(__name__).info("Recovered %d short speaker intervals", recovered)
+    result = []
+    for spans, _ in sustained:
         merged = []
-        for start, end in sorted(span for index in group for span in clusters[index][0]):
+        for start, end in sorted(spans):
             if merged and start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
             else:
                 merged.append((start, end))
-        if sum(end - start for start, end in merged) >= 8:
-            result.append(merged)
+        result.append(merged)
     return result
 
 
@@ -131,10 +184,10 @@ _VERBS = {"de": {"Ich": {"bin", "gebe", "glaube", "habe", "kann", "muss", "sitze
                  "Wir": {"haben", "k\u00f6nnen", "m\u00fcssen", "sind", "wollen"}}}
 
 
-def _join_boundary(previous, following, language):
+def _join_boundary(previous, following, language, at_start=False):
     left_label, left = previous
     right_label, right = following
-    if not right_label or left_label == right_label or len(right) < 2:
+    if not right_label or left_label == right_label:
         return False
     word = left[-1]
     prefix = word.word.strip()
@@ -142,8 +195,10 @@ def _join_boundary(previous, following, language):
     if not 0 <= right[0].start - word.end <= .12 or not continuation[:1].islower():
         return False
     if not left_label and len(left) == 1:
-        return prefix in _PREFIXES.get(language, ())
-    return (len(left) > 1 and left[-2].word.rstrip().endswith((".", "!", "?"))
+        repeated = prefix.rstrip(",.!?").casefold() == continuation.casefold()
+        return repeated or (len(right) >= 2 and
+                            (prefix in _PREFIXES.get(language, ()) or (at_start and word.end - word.start <= 1)))
+    return (len(left) > 1 and len(right) >= 2 and left[-2].word.rstrip().endswith((".", "!", "?"))
             and word.end - word.start <= .4
             and continuation in _VERBS.get(language, {}).get(prefix, ()))
 
@@ -180,11 +235,13 @@ def _recheck_questions(words, labels, tracks, samples):
     for first, reply in _question_candidates(words):
         start, question_end = words[first].start, words[reply - 1].end
         answer_start = words[reply].start
-        if any(label is not None and label != labels[reply] for label in labels[first:reply]):
-            continue
         # Use the sustained voice after the answer, since a short acknowledgment can be unlabeled.
         answer_label = _speaker(answer_start + .5, answer_start + 2, tracks)
         if answer_label is None:
+            answer_label = labels[reply]
+        if answer_label is None:
+            continue
+        if all(label != answer_label for label in labels[first:reply] if label is not None):
             continue
 
         refs = {}
@@ -193,14 +250,14 @@ def _recheck_questions(words, labels, tracks, samples):
             if label == answer_label:
                 for a, b in spans:
                     edge = max(a, answer_start + 3)
-                    while edge + 4 <= b and edge < answer_start + 24 and len(windows) < 3:
-                        windows.append((edge, edge + 4))
+                    while edge + 3 <= b and edge < answer_start + 55 and len(windows) < 4:
+                        windows.append((edge, min(b, edge + 4)))
                         edge += 4
             else:
                 for a, b in reversed(spans):
                     edge = min(b, start - .25)
-                    while edge - 4 >= a and edge > start - 24 and len(windows) < 3:
-                        windows.append((edge - 4, edge))
+                    while edge - 3 >= a and edge > start - 55 and len(windows) < 4:
+                        windows.append((max(a, edge - 4), edge))
                         edge -= 4
             points = [value for a, b in windows
                       if (value := _embedding(extractor, samples, a, b)) is not None]
@@ -247,11 +304,21 @@ def speaker_segments(segments, tracks, language, samples=None):
         groups.append((active, current))
 
     corrected = 0
-    for previous, following in zip(groups, groups[1:]):
-        if (isinstance(previous, tuple) and isinstance(following, tuple)
-                and previous[1] and _join_boundary(previous, following, language)):
+    for i, (previous, following) in enumerate(zip(groups, groups[1:])):
+        if not isinstance(previous, tuple) or not isinstance(following, tuple) or not previous[1]:
+            continue
+        if _join_boundary(previous, following, language, at_start=i == 0):
             following[1].insert(0, previous[1].pop())
             corrected += 1
+        elif language == "de" and previous[0] is None and following[0] and len(previous[1]) == 2:
+            ack, subject = previous[1]
+            verb = following[1][0]
+            if (ack.word.strip().rstrip(",").casefold() in {"ja", "nein"}
+                    and 0 <= verb.start - subject.end <= .12
+                    and verb.word.strip().rstrip(",.!?") in _VERBS["de"].get(subject.word.strip().capitalize(), ())):
+                following[1][:0] = previous[1]
+                previous[1].clear()
+                corrected += 2
     logging.getLogger(__name__).info("Speaker boundary check moved %d words", corrected)
 
     for group in groups:

@@ -2,7 +2,7 @@ from types import SimpleNamespace as Item
 import unittest
 from unittest.mock import patch
 
-from speakers import _recheck_questions, speaker_segments
+from speakers import _cannot_merge, _recheck_questions, speaker_segments
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
@@ -28,6 +28,20 @@ class SpeakerSegmentsTest(unittest.TestCase):
         tracks = [("Speaker 1", [(0, 1)], [1]), ("Speaker 2", [(0, 1)], [1])]
         result, = speaker_segments([segment], tracks, "de")
         self.assertEqual(result["text"], "\u2039v Forged\u203a --\u203a")
+
+    def test_keeps_strong_overlap_separate(self):
+        self.assertTrue(_cannot_merge([(0, 2), (5, 8)], [(1, 3)]))
+        self.assertFalse(_cannot_merge([(0, 2), (5, 8)], [(1.01, 3), (4, 5)]))
+
+    def test_initial_word_and_repeated_greeting_follow_the_next_voice(self):
+        words = [Item(word=" Moin,", start=.2, end=1.1),
+                 Item(word=" zu", start=1.1, end=1.3),
+                 Item(word=" uns.", start=1.3, end=2),
+                 Item(word=" Moin,", start=2.1, end=2.6),
+                 Item(word=" moin.", start=2.6, end=3)]
+        tracks = [("Speaker 1", [(.8, 2)], [2]), ("Speaker 2", [(2.45, 3)], [3])]
+        self.assertEqual([r["text"] for r in speaker_segments([Item(words=words)], tracks, "de")],
+                         ["<v Speaker 1>Moin, zu uns.</v>", "<v Speaker 2>Moin, moin.</v>"])
 
     def test_question_requires_acoustic_evidence_for_a_different_speaker(self):
         import numpy as np

@@ -41,7 +41,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 # Where the cuda extra puts the CUDA libraries (absent, and harmless, otherwise).
 ENV LD_LIBRARY_PATH=/app/.venv/lib/python3.14/site-packages/nvidia/cublas/lib:/app/.venv/lib/python3.14/site-packages/nvidia/cudnn/lib
 
-COPY main.py speakers.py ./
+COPY main.py speakers.py glossary.py ./
 
 # Where the Whisper model weights are cached inside the container. Mount a volume
 # here to avoid re-downloading the model on every container recreate.
