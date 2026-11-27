@@ -97,7 +97,9 @@ With both paths configured, the regular transcription job (including
 by speaker. German sentence-start rules repair a narrow class of split
 sentence boundaries and use voice embeddings to recheck short question/answer
 turns. Ambiguous audio may have no label. Labels are
-anonymous and local to the episode. This pass changes cue boundaries and
+anonymous and local to the episode. A separate segmentation of the opening
+helps recover short early turns, then maps them to the voices from the full
+episode. This pass changes cue boundaries and
 does not re-decode the text. With the variables unset, the sidecar
 transcribes as before.
 
@@ -114,3 +116,6 @@ Matching is case insensitive and uses the entire album or title.
 Episodes without a matching tag receive no hints. The hints go into
 Whisper's decoding through the normal transcription flow, including
 **Regenerate with AI**. They do not affect anonymous speaker labels.
+
+With speaker processing active, close spelling variants are checked against
+a short audio window before a configured spelling replaces them.

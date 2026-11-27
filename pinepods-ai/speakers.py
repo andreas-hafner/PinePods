@@ -25,9 +25,7 @@ def _diarizer(segmentation, embedding):
     return s.OfflineSpeakerDiarization(config)
 
 
-def diarize(samples):
-    model = _diarizer(os.environ["PINEPODS_AI_SPEAKER_SEGMENTATION"],
-                      os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"])
+def _intervals(model, samples, constrained):
     tracks = defaultdict(list)
     turns = sorted(model.process(samples).sort_by_start_time(), key=lambda turn: turn.start)
     for turn in turns:
@@ -36,9 +34,39 @@ def diarize(samples):
             spans[-1] = (spans[-1][0], max(spans[-1][1], turn.end))
         else:
             spans.append((turn.start, turn.end))
-    ordered = sorted(_merge_clusters(samples, tracks.values()))
+    ordered = sorted(_merge_clusters(samples, tracks.values(), constrained=constrained))
     logging.getLogger(__name__).info("Diarization grouped %d raw clusters into %d speakers",
                                      len(tracks), len(ordered))
+    return ordered
+
+
+def _replace_intro(global_tracks, intro_tracks, cut):
+    associations = []
+    for i, local in enumerate(intro_tracks):
+        for j, global_spans in enumerate(global_tracks):
+            shared = sum(max(0.0, min(b, d, cut) - max(a, c))
+                         for a, b in local for c, d in global_spans if c < cut)
+            associations.append((shared, i, j))
+    used_local, used_global = set(), set()
+    updated = [list(spans) for spans in global_tracks]
+    for shared, i, j in sorted(associations, reverse=True):
+        if shared < 4 or i in used_local or j in used_global:
+            continue
+        used_local.add(i)
+        used_global.add(j)
+        updated[j] = ([(a, min(b, cut)) for a, b in intro_tracks[i] if a < cut]
+                      + [(max(a, cut), b) for a, b in global_tracks[j] if b > cut])
+    return sorted(spans for spans in updated if spans)
+
+
+def diarize(samples):
+    model = _diarizer(os.environ["PINEPODS_AI_SPEAKER_SEGMENTATION"],
+                      os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"])
+    ordered = _intervals(model, samples, constrained=False)
+    if len(samples) > 135 * 16000 and len(ordered) >= 2:
+        intro = _intervals(model, samples[:125 * 16000], constrained=True)
+        if len(intro) >= 2:
+            ordered = _replace_intro(ordered, intro, 120)
     return [(f"Speaker {i}", spans, [end for _, end in spans])
             for i, spans in enumerate(ordered, 1)]
 
@@ -77,7 +105,7 @@ def _cannot_merge(left, right):
     return False
 
 
-def _merge_clusters(samples, tracks):
+def _merge_clusters(samples, tracks, constrained=True):
     import numpy as np
 
     extractor = _embedding_extractor()
@@ -100,7 +128,7 @@ def _merge_clusters(samples, tracks):
     vectors = np.stack([center for _, center in clusters])
     similarities = vectors @ vectors.T
     incompatible = {(i, j) for i, (left, _) in enumerate(clusters)
-                    for j, (right, _) in enumerate(clusters[:i]) if _cannot_merge(left, right)}
+                    for j, (right, _) in enumerate(clusters[:i]) if constrained and _cannot_merge(left, right)}
     groups = [[i] for i in range(len(clusters))]
     while len(groups) > 1:
         score, a, b = max(((float(similarities[np.ix_(left, right)].mean()), i, j)

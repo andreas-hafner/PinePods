@@ -41,7 +41,7 @@ from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from glossary import audio_hints, parse_glossary
+from glossary import audio_hints, parse_glossary, refine_names
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("pinepods-ai")
@@ -325,6 +325,9 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
             from speakers import diarize, speaker_segments
 
             yield json.dumps({"type": "progress", "progress": 0.99}) + "\n"
+            if hints:
+                refine_names(model, audio, timed_segments, info.language, hints)
+                text_parts = [segment.text.strip() for segment in timed_segments]
             segments = list(speaker_segments(timed_segments, diarize(audio), info.language, audio))
 
         log.info("Transcribed %s in %.1fs (%d segments, lang=%s)",

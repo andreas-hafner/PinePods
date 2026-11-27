@@ -2,7 +2,7 @@ from types import SimpleNamespace as Item
 import unittest
 from unittest.mock import patch
 
-from speakers import _cannot_merge, _recheck_questions, speaker_segments
+from speakers import _cannot_merge, _recheck_questions, _replace_intro, speaker_segments
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
@@ -28,6 +28,12 @@ class SpeakerSegmentsTest(unittest.TestCase):
         tracks = [("Speaker 1", [(0, 1)], [1]), ("Speaker 2", [(0, 1)], [1])]
         result, = speaker_segments([segment], tracks, "de")
         self.assertEqual(result["text"], "\u2039v Forged\u203a --\u203a")
+
+    def test_intro_uses_sustained_labels_and_keeps_full_episode_tails(self):
+        full = [[(4, 8), (14, 22)], [(8, 14), (22, 30)]]
+        intro = [[(0, 4), (8, 12)], [(4, 8)]]
+        self.assertEqual(_replace_intro(full, intro, 12),
+                         [[(0, 4), (8, 12), (12, 14), (22, 30)], [(4, 8), (14, 22)]])
 
     def test_keeps_strong_overlap_separate(self):
         self.assertTrue(_cannot_merge([(0, 2), (5, 8)], [(1, 3)]))
