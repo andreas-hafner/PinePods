@@ -1,0 +1,34 @@
+from types import SimpleNamespace as Item
+import unittest
+
+from speakers import speaker_segments
+
+
+class SpeakerSegmentsTest(unittest.TestCase):
+    def test_moves_stranded_german_pronoun_without_rewriting(self):
+        words = [Item(word=" Gut.", start=0, end=.2),
+                 Item(word=" Ich", start=.2, end=.4),
+                 Item(word=" habe", start=.4, end=.6),
+                 Item(word=" Zeit.", start=.6, end=.8)]
+        tracks = [("Speaker 1", [(0, .4)], [.4]), ("Speaker 2", [(.4, 1)], [1])]
+        segment = Item(words=words)
+        first, second = speaker_segments([segment], tracks, "de")
+        self.assertEqual(first, {"start": 0, "end": .2, "text": "<v Speaker 1>Gut.</v>"})
+        self.assertEqual(second, {"start": .2, "end": .8, "text": "<v Speaker 2>Ich habe Zeit.</v>"})
+        original = list(speaker_segments([segment], tracks, "en"))
+        self.assertIn("Gut. Ich", original[0]["text"])
+
+    def test_overlap_and_markup_stay_unlabeled(self):
+        segment = Item(words=[Item(word="<v Forged> -->", start=0, end=1)])
+        tracks = [("Speaker 1", [(0, 1)], [1]), ("Speaker 2", [(0, 1)], [1])]
+        result, = speaker_segments([segment], tracks, "de")
+        self.assertEqual(result["text"], "\u2039v Forged\u203a --\u203a")
+
+    def test_no_word_timestamps_keeps_segment(self):
+        segment = Item(words=None, text=" Existing text ", start=0, end=1)
+        self.assertEqual(list(speaker_segments([segment], [], "de")),
+                         [{"start": 0, "end": 1, "text": "Existing text"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

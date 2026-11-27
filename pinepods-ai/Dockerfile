@@ -28,18 +28,20 @@ COPY pyproject.toml uv.lock ./
 # instead: AVX2 on x86-64, plain ARMv8 on arm64.
 RUN --mount=from=uv,source=/uv,target=/bin/uv \
     if [ "$TARGETARCH" = "amd64" ]; then \
+        SPEAKER_EXTRA="--extra speakers"; \
         export CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF"; \
     else \
+        SPEAKER_EXTRA=""; \
         export CMAKE_ARGS="-DGGML_NATIVE=OFF"; \
     fi \
     && if [ "$GPU" = "cuda" ]; then EXTRAS="--extra cuda"; else EXTRAS=""; fi \
-    && uv sync --locked --no-cache $EXTRAS
+    && uv sync --locked --no-cache $EXTRAS $SPEAKER_EXTRA
 ENV PATH="/app/.venv/bin:$PATH"
 
 # Where the cuda extra puts the CUDA libraries (absent, and harmless, otherwise).
 ENV LD_LIBRARY_PATH=/app/.venv/lib/python3.14/site-packages/nvidia/cublas/lib:/app/.venv/lib/python3.14/site-packages/nvidia/cudnn/lib
 
-COPY main.py .
+COPY main.py speakers.py ./
 
 # Where the Whisper model weights are cached inside the container. Mount a volume
 # here to avoid re-downloading the model on every container recreate.

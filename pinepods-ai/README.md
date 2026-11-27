@@ -82,3 +82,20 @@ docker run --rm -p 8100:8100 \
 Or enable the commented-out `pinepods-ai` service in your
 `deployment/docker/compose-files/docker-compose-*/docker-compose.yml` and set
 `PINEPODS_AI_URL: http://pinepods-ai:8100` on the `pinepods` service.
+
+### Optional speaker labels
+
+On Linux amd64, set both `PINEPODS_AI_SPEAKER_SEGMENTATION` and
+`PINEPODS_AI_SPEAKER_EMBEDDING` to local ONNX files mounted into the
+sidecar container. Use the sherpa-onnx Pyannote 3.0 segmentation model and
+a compatible 16 kHz speaker embedding model such as 3D-Speaker ERes2Net.
+The amd64 image includes sherpa-onnx. For development outside Docker,
+install the `speakers` extra.
+
+With both paths configured, the regular transcription job (including
+**Regenerate with AI**) uses Whisper word timestamps to split captions
+by speaker. German sentence-start rules repair a narrow class of split
+sentence boundaries. Ambiguous audio may have no label. Labels are
+anonymous and local to the episode. This pass changes cue boundaries and
+does not re-decode the text. With the variables unset, the sidecar
+transcribes as before.

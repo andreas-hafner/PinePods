@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+speakers = ["sherpa-onnx==2.0.3; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # CUDA libraries for WHISPER_DEVICE=cuda (the -cuda image, amd64 only).
 cuda = [
     "nvidia-cublas-cu12==12.*; sys_platform == 'linux' and platform_machine == 'x86_64'",

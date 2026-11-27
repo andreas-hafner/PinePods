@@ -288,16 +288,38 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
     started = time.time()
     log.info("Transcribing %s (model=%s)", path, model_name)
     try:
-        segments_iter, info = model.transcribe(path, language=language, beam_size=BEAM_SIZE)
+        speaker_enabled = bool(os.getenv("PINEPODS_AI_SPEAKER_SEGMENTATION"))
+        if speaker_enabled:
+            if not os.getenv("PINEPODS_AI_SPEAKER_EMBEDDING"):
+                raise ValueError("Speaker diarization also requires PINEPODS_AI_SPEAKER_EMBEDDING")
+            from faster_whisper import BatchedInferencePipeline
+            from faster_whisper.audio import decode_audio
+
+            audio = decode_audio(path, sampling_rate=16000)
+            segments_iter, info = BatchedInferencePipeline(model=model).transcribe(
+                audio, language=language, beam_size=BEAM_SIZE, word_timestamps=True,
+                vad_filter=True, batch_size=8 if DEVICE == "cuda" else 1,
+            )
+        else:
+            segments_iter, info = model.transcribe(path, language=language, beam_size=BEAM_SIZE)
         total = float(info.duration or 0.0)
         segments: list[dict] = []
         text_parts: list[str] = []
+        timed_segments = []
         for seg in segments_iter:
             piece = seg.text.strip()
             segments.append({"start": round(seg.start, 3), "end": round(seg.end, 3), "text": piece})
             text_parts.append(piece)
-            progress = min(seg.end / total, 1.0) if total > 0 else 0.0
+            if speaker_enabled:
+                timed_segments.append(seg)
+            progress = min(seg.end / total, .98 if speaker_enabled else 1.0) if total > 0 else 0.0
             yield json.dumps({"type": "progress", "progress": round(progress, 4)}) + "\n"
+
+        if speaker_enabled:
+            from speakers import diarize, speaker_segments
+
+            yield json.dumps({"type": "progress", "progress": 0.99}) + "\n"
+            segments = list(speaker_segments(timed_segments, diarize(audio), info.language))
 
         log.info("Transcribed %s in %.1fs (%d segments, lang=%s)",
                  path, time.time() - started, len(segments), info.language)
