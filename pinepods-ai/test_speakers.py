@@ -44,6 +44,10 @@ class SpeakerSegmentsTest(unittest.TestCase):
                 self.assertEqual(probe.call_count, 2)
                 self.assertEqual(cues[0]["start"], 8)
                 self.assertEqual(cues[-1]["end"], 11)
+        with patch("speakers._local_overlap", return_value=first_vote):
+            cues = list(speaker_segments([Item(words=words)], tracks[:1], "en", samples=object(),
+                                         review_model=object(), candidates=[(9.2, 10.2)]))
+        self.assertTrue(any(cue["text"].startswith("Both talk.") for cue in cues))
 
     def test_review_candidates_include_short_gaps_and_keep_a_fixed_budget(self):
         words = [Item(start=1, end=2), Item(start=2, end=2.5), Item(start=2.5, end=3)]

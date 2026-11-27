@@ -481,7 +481,8 @@ def speaker_segments(segments, tracks, language, samples=None, *, review_model=N
             _recheck_questions(words, labels, tracks, samples)
         _align_answer_prefixes(words, labels)
     overlapping = set()
-    if samples is not None and review_model is not None and len(tracks) >= 2:
+    # A short second voice can appear in raw overlap and be dropped by clustering.
+    if samples is not None and review_model is not None and (len(tracks) >= 2 or candidates):
         overlapping = _review_overlapping_words(words, labels, review_model, samples, candidates)
     labels = iter(labels)
     # Keep the original text and timing for segments where Whisper supplied no words.
