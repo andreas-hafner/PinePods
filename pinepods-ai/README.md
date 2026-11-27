@@ -108,7 +108,10 @@ and short gaps or isolated changes in the assigned voice. It rechecks up
 to 128 candidate windows with local audio context. A second window with
 different context must corroborate overlapping speech before the job
 withholds the affected words' speaker labels. Those words retain their
-text and time range in the saved transcript.
+text and time range in the saved transcript. For fragmented sentences,
+the job compares the complete sentence audio with sustained voice
+references. Strong evidence can restore a dominant speaker across its
+cues, including when a brief overlapping voice interrupted the alignment.
 
 ### Optional Whisper glossary
 

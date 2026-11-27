@@ -469,6 +469,59 @@ def _review_overlapping_words(words, labels, model, samples, candidates):
     return affected
 
 
+def _recheck_sentence_context(words, labels, tracks, samples, overlapping):
+    """Resolve fragmented speaker labels using the audio of the complete sentence."""
+    import numpy as np
+
+    if sum(any(end - start >= 4 for start, end in spans) for _, spans, _ in tracks) < 2:
+        return
+    extractor = _embedding_extractor()
+    profiles = {}
+    for label, spans, _ in tracks:
+        references = []
+        for start, end in sorted(spans, key=lambda span: span[1] - span[0], reverse=True):
+            if end - start < 4 or len(references) == 5:
+                break
+            middle = (start + end) / 2
+            if _speaker(middle - 2, middle + 2, tracks) == label:
+                value = _embedding(extractor, samples, middle - 2, middle + 2)
+                if value is not None:
+                    references.append(value)
+        if references:
+            center = np.mean(references, axis=0)
+            profiles[label] = center / max(1e-8, np.linalg.norm(center))
+    if len(profiles) < 2:
+        return
+
+    first = 0
+    checked = 0
+    for i, word in enumerate(words):
+        if not word.word.rstrip().endswith((".", "?", "!")):
+            continue
+        start, first = first, i + 1
+        current = labels[start:first]
+        duration = word.end - words[start].start
+        if len(current) < 4 or not 1.2 <= duration <= 12 or len(set(current)) < 2:
+            continue
+        if checked == MAX_REVIEW_WINDOWS:
+            break
+        checked += 1
+        sentence = _embedding(extractor, samples, words[start].start, word.end)
+        if sentence is None:
+            continue
+        ranked = sorted(((float(sentence @ profile), label) for label, profile in profiles.items()),
+                        reverse=True)
+        score, label = ranked[0]
+        # Agreement among the already labelled words is additional evidence.
+        margin = .05 if all(value in (None, label) for value in current) else .075
+        if score < .5 or score - ranked[1][0] < margin or current.count(label) < 2:
+            continue
+        # A continuous sentence can have a dominant voice even during brief crosstalk.
+        # Keeping its word timestamps allows the UI to retain the precise cue positions.
+        labels[start:first] = [label] * len(current)
+        overlapping.difference_update(id(item) for item in words[start:first])
+
+
 def speaker_segments(segments, tracks, language, samples=None, *, review_model=None, candidates=()):
     """Build timed display cues from word timestamps and diarized voice tracks."""
     words = [word for segment in segments for word in (segment.words or ())]
@@ -484,6 +537,7 @@ def speaker_segments(segments, tracks, language, samples=None, *, review_model=N
     # A short second voice can appear in raw overlap and be dropped by clustering.
     if samples is not None and review_model is not None and (len(tracks) >= 2 or candidates):
         overlapping = _review_overlapping_words(words, labels, review_model, samples, candidates)
+        _recheck_sentence_context(words, labels, tracks, samples, overlapping)
     labels = iter(labels)
     # Keep the original text and timing for segments where Whisper supplied no words.
     groups = []

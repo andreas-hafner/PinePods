@@ -3,12 +3,33 @@ import unittest
 from unittest.mock import patch
 
 from speakers import (
-    MAX_REVIEW_WINDOWS, _cannot_merge, _overlaps, _recheck_questions,
+    MAX_REVIEW_WINDOWS, _cannot_merge, _overlaps, _recheck_questions, _recheck_sentence_context,
     _replace_intro, _review_windows, diarize, speaker_segments,
 )
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
+    def test_sentence_context_restores_continuity_with_voice_evidence(self):
+        import numpy as np
+
+        words = [Item(word=word, start=10 + .4 * i, end=10.4 + .4 * i)
+                 for i, word in enumerate((" Ja,", " das", " passt", " gut.", " Genau."))]
+        left, right = "Speaker 1", "Speaker 2"
+        tracks = [(left, [(0, 6)], [6]), (right, [(15, 21)], [21])]
+        old_voice, new_voice = np.eye(2)
+        mixed = np.array([.707, .707])
+        for voice, expected in ((new_voice, [right] * 4), (mixed, [left, None, right, right])):
+            with self.subTest(expected=expected):
+                labels = [left, None, right, right, None]
+                overlap = {id(words[1]), id(words[4])}
+                with patch("speakers._embedding_extractor"), patch(
+                    "speakers._embedding", side_effect=[old_voice, new_voice, voice]
+                ):
+                    _recheck_sentence_context(words, labels, tracks, object(), overlap)
+                self.assertEqual(labels, expected + [None])
+                self.assertIn(id(words[4]), overlap)
+                self.assertEqual(id(words[1]) in overlap, voice is mixed)
+
     def test_diarize_keeps_overlap_candidates_from_both_passes(self):
         samples = bytearray(136 * 16000)
         full = [[(0, 5), (131, 133)], [(7, 12), (132, 134)]]
