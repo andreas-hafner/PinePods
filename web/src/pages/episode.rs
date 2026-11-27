@@ -298,7 +298,8 @@ fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, Opt
                 let previous = &cues[i - 1];
                 let surrounding = previous.speaker.as_deref();
                 if surrounding == next.speaker.as_deref()
-                    && cue.start - previous.end <= 0.4 && next.start - cue.end <= 0.4
+                    && (-0.2..=1.25).contains(&(cue.start - previous.end))
+                    && (-0.2..=1.25).contains(&(next.start - cue.end))
                 {
                     label = surrounding;
                 }
