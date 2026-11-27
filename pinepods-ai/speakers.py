@@ -307,11 +307,32 @@ def _recheck_questions(words, labels, tracks, samples):
         logging.getLogger(__name__).info("Rechecked %d question/answer speaker boundaries", corrected)
 
 
+def _align_answer_prefixes(words, labels):
+    # A diarization boundary can lag into a short answer. Require an explicit
+    # question and a closely timed acknowledgment, subject, and matching verb.
+    for i in range(1, len(words) - 2):
+        question, ack, subject, verb = words[i - 1:i + 3]
+        question_label, ack_label, subject_label, verb_label = labels[i - 1:i + 3]
+        if (not verb_label or verb_label == question_label
+                or ack_label != question_label or subject_label != question_label
+                or not question.word.rstrip().endswith("?")
+                or ack.word.strip().rstrip(",").casefold() not in {"ja", "nein"}
+                or not 0 <= ack.start - question.end <= 2
+                or not 0 <= subject.start - ack.end <= .12
+                or not 0 <= verb.start - subject.end <= .12
+                or verb.start - ack.start > 1.5):
+            continue
+        if verb.word.strip().rstrip(",.!?") in _VERBS["de"].get(subject.word.strip().capitalize(), ()):
+            labels[i:i + 2] = [verb_label, verb_label]
+
+
 def speaker_segments(segments, tracks, language, samples=None):
     words = [word for segment in segments for word in (segment.words or ())]
     labels = [_speaker(word.start, word.end, tracks) for word in words]
-    if language == "de" and samples is not None:
-        _recheck_questions(words, labels, tracks, samples)
+    if language == "de":
+        if samples is not None:
+            _recheck_questions(words, labels, tracks, samples)
+        _align_answer_prefixes(words, labels)
     labels = iter(labels)
     # Keep the original text and timing for segments where Whisper supplied no words.
     groups = []

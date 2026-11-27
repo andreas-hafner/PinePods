@@ -6,6 +6,30 @@ from speakers import _cannot_merge, _recheck_questions, _replace_intro, speaker_
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
+    def test_short_answer_starts_at_acknowledgment_after_speaker_change(self):
+        question = [Item(word=" oder", start=67.96, end=68.08),
+                    Item(word=" Gerrit?", start=68.08, end=68.34)]
+        reply = [Item(word=" Ja,", start=69.03, end=69.39),
+                 Item(word=" du", start=69.47, end=70.23),
+                 Item(word=" hast", start=70.23, end=70.45),
+                 Item(word=" recht.", start=70.45, end=70.8)]
+        tracks = [("Speaker 2", [(67, 70.23)], [70.23]),
+                  ("Speaker 1", [(70.23, 71)], [71])]
+        segments = [Item(words=question), Item(words=reply)]
+
+        self.assertEqual(list(speaker_segments(segments, tracks, "de")), [
+            {"start": 67.96, "end": 68.34, "text": "<v Speaker 2>oder Gerrit?</v>"},
+            {"start": 69.03, "end": 70.8, "text": "<v Speaker 1>Ja, du hast recht.</v>"},
+        ])
+        self.assertEqual(list(speaker_segments(segments, tracks, "en"))[1]["text"],
+                         "<v Speaker 2>Ja, du</v>")
+        reply[2].word = " meinst"
+        self.assertEqual(list(speaker_segments(segments, tracks, "de"))[1]["text"],
+                         "<v Speaker 2>Ja, du</v>")
+        reply[2].word = " hast"
+        self.assertEqual(list(speaker_segments(segments, tracks[:1], "de"))[1]["text"],
+                         "<v Speaker 2>Ja, du</v>")
+
     def test_moves_stranded_german_pronoun_without_rewriting(self):
         words = [Item(word=" Gut.", start=0, end=.2),
                  Item(word=" Ich", start=.2, end=.4),
