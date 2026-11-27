@@ -329,7 +329,11 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
             if hints:
                 refine_names(model, audio, timed_segments, info.language, hints)
                 text_parts = [segment.text.strip() for segment in timed_segments]
-            segments = list(speaker_segments(timed_segments, diarize(audio), info.language, audio))
+            tracks, diarization_model, overlap_candidates = diarize(audio)
+            segments = list(speaker_segments(
+                timed_segments, tracks, info.language, audio,
+                review_model=diarization_model, candidates=overlap_candidates,
+            ))
 
         log.info("Transcribed %s in %.1fs (%d segments, lang=%s)",
                  path, time.time() - started, len(segments), info.language)

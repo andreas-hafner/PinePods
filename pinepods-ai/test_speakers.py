@@ -2,10 +2,59 @@ from types import SimpleNamespace as Item
 import unittest
 from unittest.mock import patch
 
-from speakers import _cannot_merge, _recheck_questions, _replace_intro, speaker_segments
+from speakers import (
+    MAX_REVIEW_WINDOWS, _cannot_merge, _overlaps, _recheck_questions,
+    _replace_intro, _review_windows, diarize, speaker_segments,
+)
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
+    def test_diarize_keeps_overlap_candidates_from_both_passes(self):
+        samples = bytearray(136 * 16000)
+        full = [[(0, 5), (131, 133)], [(7, 12), (132, 134)]]
+        intro = [[(0, 5)], [(4, 12)]]
+        with (patch.dict("os.environ", {"PINEPODS_AI_SPEAKER_SEGMENTATION": "segmentation",
+                                        "PINEPODS_AI_SPEAKER_EMBEDDING": "embedding"}),
+              patch("speakers._diarizer"),
+              patch("speakers._raw_tracks", side_effect=[full, intro]),
+              patch("speakers._intervals", side_effect=[full, intro])):
+            tracks, _, candidates = diarize(samples)
+        self.assertEqual(len(tracks), 2)
+        self.assertEqual(candidates, [(132, 133), (4, 5)])
+
+    def test_review_requires_two_local_votes_and_preserves_words(self):
+        words = [Item(word=" Before.", start=8, end=9),
+                 Item(word=" Both", start=9.2, end=9.7),
+                 Item(word=" talk.", start=9.7, end=10.2),
+                 Item(word=" After.", start=10.4, end=11)]
+        tracks = [("Speaker 1", [(8, 10.2)], [10.2]),
+                  ("Speaker 2", [(10.4, 11)], [11])]
+        first_vote = [(9.2, 10.2)]
+        for second_vote, expected in (
+            ([(9.3, 10.15)], ["<v Speaker 1>Before.</v>", "Both talk.", "<v Speaker 2>After.</v>"]),
+            ([(10.3, 10.6)], ["<v Speaker 1>Before. Both talk.</v>", "<v Speaker 2>After.</v>"]),
+            ([], ["<v Speaker 1>Before. Both talk.</v>", "<v Speaker 2>After.</v>"]),
+        ):
+            with self.subTest(second_vote=second_vote), patch(
+                "speakers._local_overlap", side_effect=[first_vote, second_vote]
+            ) as probe:
+                cues = list(speaker_segments([Item(words=words)], tracks, "en", samples=object(),
+                                             review_model=object(), candidates=[(9.2, 10.2)]))
+                self.assertEqual([cue["text"] for cue in cues], expected)
+                self.assertEqual(probe.call_count, 2)
+                self.assertEqual(cues[0]["start"], 8)
+                self.assertEqual(cues[-1]["end"], 11)
+
+    def test_review_candidates_include_short_gaps_and_keep_a_fixed_budget(self):
+        words = [Item(start=1, end=2), Item(start=2, end=2.5), Item(start=2.5, end=3)]
+        self.assertEqual(_review_windows(words, ["Speaker 1", None, "Speaker 1"], []), [(2, 2.5)])
+        overlaps = [(10 * i, 10 * i + 1) for i in range(MAX_REVIEW_WINDOWS + 1)]
+        chosen = _review_windows([], [], overlaps)
+        self.assertEqual(len(chosen), MAX_REVIEW_WINDOWS)
+        self.assertEqual((chosen[0], chosen[-1]), (overlaps[0], overlaps[-1]))
+        self.assertEqual(list(_overlaps([[(0, 1)], [(1, 2)]], .25)), [])
+        self.assertEqual(list(_overlaps([[(0, 1)], [(.75, 2)]], .25)), [(.75, 1)])
+
     def test_opening_sentence_moves_only_with_matching_voice_evidence(self):
         import numpy as np
 

@@ -103,6 +103,13 @@ episode. This pass changes cue boundaries and
 does not re-decode the text. With the variables unset, the sidecar
 transcribes as before.
 
+The speaker job also scans the entire episode for overlapping raw tracks
+and short gaps or isolated changes in the assigned voice. It rechecks up
+to 128 candidate windows with local audio context. A second window with
+different context must corroborate overlapping speech before the job
+withholds the affected words' speaker labels. Those words retain their
+text and time range in the saved transcript.
+
 ### Optional Whisper glossary
 
 Set `PINEPODS_AI_GLOSSARY` to a JSON object mapping a podcast's embedded

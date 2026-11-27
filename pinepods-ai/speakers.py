@@ -1,11 +1,13 @@
 """Optional local diarization and word-level transcript alignment."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from itertools import groupby
 import logging
 import os
 
 INTRO_DURATION = 120
+MAX_REVIEW_WINDOWS = 128
 
 
 def _diarizer(segmentation, embedding):
@@ -27,16 +29,21 @@ def _diarizer(segmentation, embedding):
     return s.OfflineSpeakerDiarization(config)
 
 
-def _intervals(model, samples, constrained):
+def _raw_tracks(model, samples, offset=0):
     tracks = defaultdict(list)
     turns = sorted(model.process(samples).sort_by_start_time(), key=lambda turn: turn.start)
     for turn in turns:
         spans = tracks[turn.speaker]
-        if spans and turn.start <= spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], turn.end))
+        start, end = turn.start + offset, turn.end + offset
+        if spans and start <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
         else:
-            spans.append((turn.start, turn.end))
-    ordered = sorted(_merge_clusters(samples, tracks.values(), constrained=constrained))
+            spans.append((start, end))
+    return list(tracks.values())
+
+
+def _intervals(samples, tracks, constrained):
+    ordered = sorted(_merge_clusters(samples, tracks, constrained=constrained))
     logging.getLogger(__name__).info("Diarization grouped %d raw clusters into %d speakers",
                                      len(tracks), len(ordered))
     return ordered
@@ -63,17 +70,23 @@ def _replace_intro(global_tracks, intro_tracks, cut):
 
 
 def diarize(samples):
-    """Return anonymous episode-wide labels and the time intervals for each voice."""
+    """Return episode-wide tracks, the reusable model, and raw overlap candidates."""
     model = _diarizer(os.environ["PINEPODS_AI_SPEAKER_SEGMENTATION"],
                       os.environ["PINEPODS_AI_SPEAKER_EMBEDDING"])
-    ordered = _intervals(model, samples, constrained=False)
+    raw = _raw_tracks(model, samples)
+    ordered = _intervals(samples, raw, constrained=False)
+    candidates = list(_overlaps(raw, .35))
     if len(samples) > (INTRO_DURATION + 15) * 16000 and len(ordered) >= 2:
         # Give the opening pass five seconds of context beyond the splice.
-        intro = _intervals(model, samples[:(INTRO_DURATION + 5) * 16000], constrained=True)
+        opening = samples[:(INTRO_DURATION + 5) * 16000]
+        raw_intro = _raw_tracks(model, opening)
+        intro = _intervals(opening, raw_intro, constrained=True)
+        candidates.extend(_overlaps(raw_intro, .35))
         if len(intro) >= 2:
             ordered = _replace_intro(ordered, intro, INTRO_DURATION)
-    return [(f"Speaker {i}", spans, [end for _, end in spans])
-            for i, spans in enumerate(ordered, 1)]
+    tracks = [(f"Speaker {i}", spans, [end for _, end in spans])
+              for i, spans in enumerate(ordered, 1)]
+    return tracks, model, candidates
 
 
 def _embedding(extractor, samples, start, end):
@@ -368,7 +381,95 @@ def _recheck_intro_boundaries(words, labels, tracks, samples):
             break
 
 
-def speaker_segments(segments, tracks, language, samples=None):
+def _overlaps(tracks, minimum):
+    """Find simultaneous speech before raw speaker clusters are merged."""
+    events = defaultdict(int)
+    for spans in tracks:
+        for start, end in spans:
+            events[start] += 1
+            events[end] -= 1
+    active = 0
+    for time, delta in sorted(events.items()):
+        previous = active
+        active += delta
+        if previous < 2 <= active:
+            start = time
+        elif active < 2 <= previous and time - start >= minimum:
+            yield start, time
+
+
+def _review_windows(words, labels, overlaps):
+    windows = list(overlaps)
+    for label, members in groupby(range(len(words)), key=labels.__getitem__):
+        first, *remaining = members
+        last = remaining[-1] if remaining else first
+        start, end = words[first].start, words[last].end
+        if first == 0 or last == len(words) - 1 or not .2 <= end - start <= 2.5:
+            continue
+        left, right = labels[first - 1], labels[last + 1]
+        if (left and right and (label is None or left == right != label)
+                and start - words[first - 1].end <= .65
+                and words[last + 1].start - end <= .65):
+            windows.append((start, end))
+    merged = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    bounded = []
+    for start, end in merged:
+        # Probe nearby candidates together, while keeping each model input bounded.
+        while end - start > 6:
+            bounded.append((start, start + 6))
+            start += 6
+        bounded.append((start, end))
+    if len(bounded) > MAX_REVIEW_WINDOWS:
+        # Spread the fixed review budget across the episode.
+        last = len(bounded) - 1
+        return [bounded[i * last // (MAX_REVIEW_WINDOWS - 1)] for i in range(MAX_REVIEW_WINDOWS)]
+    return bounded
+
+
+def _local_overlap(model, samples, start, end, before, after):
+    offset = max(0, round((start - before) * 16000))
+    limit = min(len(samples), round((end + after) * 16000))
+    tracks = _raw_tracks(model, samples[offset:limit], offset / 16000)
+    return [(a, b) for a, b in _overlaps(tracks, .25) if a < end + .5 and b > start - .5]
+
+
+def _review_overlapping_words(words, labels, model, samples, candidates):
+    """Require both local passes to report overlap before withholding word labels."""
+    windows = _review_windows(words, labels, candidates)
+    affected = set()
+    starts = [word.start for word in words]
+    confirmed = 0
+    for start, end in windows:
+        first = _local_overlap(model, samples, start, end, 13, 16)
+        if not first:
+            continue
+        second = _local_overlap(model, samples, start, end, 15, 8)
+        for a, b in first:
+            for c, d in second:
+                overlap_start, overlap_end = max(a, c, start - .5), min(b, d, end + .5)
+                if overlap_end - overlap_start < .2:
+                    continue
+                confirmed += 1
+                # Whisper can stretch a word over silence. Also consider words
+                # beginning shortly before the overlap instead of using starts alone.
+                first_word = max(0, bisect_left(starts, overlap_start) - 1)
+                for i in range(first_word, bisect_left(starts, overlap_end)):
+                    word = words[i]
+                    shared = min(word.end, overlap_end) - max(word.start, overlap_start)
+                    if shared >= min(.15, max(.02, (word.end - word.start) * .5)):
+                        affected.add(id(word))
+                        labels[i] = None
+    logging.getLogger(__name__).info("Speaker review checked %d windows, found %d overlap matches, and withheld %d word labels",
+                                     len(windows), confirmed, len(affected))
+    return affected
+
+
+def speaker_segments(segments, tracks, language, samples=None, *, review_model=None, candidates=()):
     """Build timed display cues from word timestamps and diarized voice tracks."""
     words = [word for segment in segments for word in (segment.words or ())]
     labels = [_speaker(word.start, word.end, tracks) for word in words]
@@ -379,6 +480,9 @@ def speaker_segments(segments, tracks, language, samples=None):
         if samples is not None:
             _recheck_questions(words, labels, tracks, samples)
         _align_answer_prefixes(words, labels)
+    overlapping = set()
+    if samples is not None and review_model is not None and len(tracks) >= 2:
+        overlapping = _review_overlapping_words(words, labels, review_model, samples, candidates)
     labels = iter(labels)
     # Keep the original text and timing for segments where Whisper supplied no words.
     groups = []
@@ -401,6 +505,9 @@ def speaker_segments(segments, tracks, language, samples=None):
     corrected = 0
     for i, (previous, following) in enumerate(zip(groups, groups[1:])):
         if not isinstance(previous, tuple) or not isinstance(following, tuple) or not previous[1]:
+            continue
+        # Sentence rules must not override the acoustic overlap decision.
+        if id(previous[1][-1]) in overlapping or id(following[1][0]) in overlapping:
             continue
         if _join_boundary(previous, following, language, at_start=i == 0):
             following[1].insert(0, previous[1].pop())
