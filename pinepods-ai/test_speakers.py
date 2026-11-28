@@ -23,12 +23,86 @@ class SpeakerSegmentsTest(unittest.TestCase):
                 labels = [left, None, right, right, None]
                 overlap = {id(words[1]), id(words[4])}
                 with patch("speakers._embedding_extractor"), patch(
-                    "speakers._embedding", side_effect=[old_voice, new_voice, voice]
+                    "speakers._embedding", side_effect=[old_voice, new_voice, voice, old_voice, new_voice]
                 ):
                     _recheck_sentence_context(words, labels, tracks, object(), overlap)
                 self.assertEqual(labels, expected + [None])
                 self.assertIn(id(words[4]), overlap)
                 self.assertEqual(id(words[1]) in overlap, voice is mixed)
+
+    def _uniform_sentence_case(self, end, sentence_voice, halves=None):
+        """Run the sentence check on one sentence inside a long, uniformly labelled track."""
+        import numpy as np
+
+        first, second = "Speaker 1", "Speaker 2"
+        # The second voice's long track covers the sentence, as after a missed turn.
+        tracks = [(first, [(0, 4.5), (5, 9.5), (45, 50)], [4.5, 9.5, 50]),
+                  (second, [(10, 40), (51, 56), (57, 62)], [40, 56, 62])]
+        texts = (" Heute", " testen", " wir", " das", " neue", " Mikrofon.")
+        step = (end - 14) / len(texts)
+        words = [Item(word=text, start=14 + i * step, end=14 + (i + 1) * step)
+                 for i, text in enumerate(texts)]
+        labels = [second] * len(words)
+        one, two = np.array([1.0, 0.0]), np.array([.8, .6])
+
+        def embedding(_, samples, start, stop):
+            if start >= 14 and stop <= end + 1e-6:
+                if halves and stop - start < end - 14 - 1e-6:
+                    return halves[0] if start < 14 + 1e-6 else halves[1]
+                return sentence_voice
+            middle = (start + stop) / 2
+            return one if middle < 9.6 or 44 < middle < 50.5 else two
+
+        with patch("speakers._embedding_extractor"), patch("speakers._embedding", side_effect=embedding):
+            _recheck_sentence_context(words, labels, tracks, object(), set())
+        return labels, one, two
+
+    def test_uniformly_mislabelled_sentence_follows_consistent_voice_evidence(self):
+        import numpy as np
+
+        labels, _, _ = self._uniform_sentence_case(16.5, np.array([1.0, 0.0]))
+        self.assertEqual(labels, ["Speaker 1"] * 6)
+        # Just below the minimum duration, a short sentence keeps its label.
+        labels, _, _ = self._uniform_sentence_case(16.3, np.array([1.0, 0.0]))
+        self.assertEqual(labels, ["Speaker 2"] * 6)
+        # Missing audio evidence never changes a label.
+        labels, _, _ = self._uniform_sentence_case(16.5, None)
+        self.assertEqual(labels, ["Speaker 2"] * 6)
+
+    def test_uniform_sentence_with_similar_or_mixed_voices_keeps_its_label(self):
+        import numpy as np
+
+        # Similar voices produce only a small margin towards the other profile.
+        similar = np.array([1.0, .3]) / np.linalg.norm([1.0, .3])
+        labels, one, two = self._uniform_sentence_case(16.5, similar)
+        self.assertGreater(similar @ one, similar @ two)
+        self.assertEqual(labels, ["Speaker 2"] * 6)
+        # A sentence that favours the other voice only in one half stays unchanged.
+        mixed = np.array([1.0, 0.0])
+        labels, one, two = self._uniform_sentence_case(16.5, mixed, halves=(one, two))
+        self.assertEqual(labels, ["Speaker 2"] * 6)
+
+    def test_short_fragment_conflict_needs_nearby_voice_evidence_for_the_majority(self):
+        import numpy as np
+
+        tracks = [("Speaker 1", [(0, 4.5), (5, 9.5)], [4.5, 9.5]),
+                  ("Speaker 2", [(11.5, 15), (15.5, 20)], [15, 20])]
+        words = [Item(word=text, start=10 + .1 * i, end=10.12 + .1 * i)
+                 for i, text in enumerate((" Und", " dann", " habe", " ich", " das", " so", " gemacht", " hier."))]
+        one, two = np.array([1.0, 0.0]), np.array([0.0, 1.0])
+        for voice, expected in ((one, ["Speaker 1"] * 7 + [None]),
+                                (two, ["Speaker 2"] * 3 + ["Speaker 1"] * 4 + [None])):
+            with self.subTest(voice=voice):
+                labels = ["Speaker 2"] * 3 + ["Speaker 1"] * 4 + [None]
+
+                def embedding(_, samples, start, stop):
+                    if start >= 10 and stop <= 10.83:
+                        return voice
+                    return one if stop <= 10 else two
+
+                with patch("speakers._embedding_extractor"), patch("speakers._embedding", side_effect=embedding):
+                    _recheck_sentence_context(words, labels, tracks, object(), set())
+                self.assertEqual(labels, expected)
 
     def test_diarize_keeps_overlap_candidates_from_both_passes(self):
         samples = bytearray(136 * 16000)

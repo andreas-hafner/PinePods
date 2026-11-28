@@ -469,13 +469,47 @@ def _review_overlapping_words(words, labels, model, samples, candidates):
     return affected
 
 
+def _local_reference(extractor, samples, tracks, start, end, label, cache):
+    """Average nearby sustained speech of one voice, recorded under similar conditions."""
+    import numpy as np
+
+    spans = next(spans for name, spans, _ in tracks if name == label)
+    nearby = sorted((min(abs(a - end), abs(b - start)), a, b) for a, b in spans
+                    if b - a >= 3 and (b <= start - .3 or a >= end + .3))
+    points = []
+    for distance, a, b in nearby[:4]:
+        if distance > 120:
+            break
+        window = (b - 3, b) if b <= start else (a, a + 3)
+        if window not in cache:
+            cache[window] = (_embedding(extractor, samples, *window)
+                             if _speaker(*window, tracks) == label else None)
+        if cache[window] is not None:
+            points.append(cache[window])
+    if len(points) < 2:
+        return None
+    center = np.mean(points, axis=0)
+    return center / max(1e-8, np.linalg.norm(center))
+
+
 def _recheck_sentence_context(words, labels, tracks, samples, overlapping):
-    """Resolve fragmented speaker labels using the audio of the complete sentence."""
+    """Resolve fragmented or uniformly mislabelled sentences using the sentence audio."""
     import numpy as np
 
     if sum(any(end - start >= 4 for start, end in spans) for _, spans, _ in tracks) < 2:
         return
     extractor = _embedding_extractor()
+    cache = {}
+
+    def local_margin(start, end, sentence, label, other):
+        # Episode-wide profiles can drift with level and room tone. Nearby speech of
+        # both voices is an independent second reference for the same decision.
+        mine = _local_reference(extractor, samples, tracks, start, end, label, cache)
+        theirs = _local_reference(extractor, samples, tracks, start, end, other, cache)
+        if mine is None or theirs is None:
+            return None
+        return float(sentence @ mine - sentence @ theirs)
+
     profiles = {}
     for label, spans, _ in tracks:
         references = []
@@ -494,19 +528,52 @@ def _recheck_sentence_context(words, labels, tracks, samples, overlapping):
         return
 
     first = 0
-    checked = 0
+    checked = short = relabelled = 0
     for i, word in enumerate(words):
         if not word.word.rstrip().endswith((".", "?", "!")):
             continue
         start, first = first, i + 1
         current = labels[start:first]
-        duration = word.end - words[start].start
-        if len(current) < 4 or not 1.2 <= duration <= 12 or len(set(current)) < 2:
+        begin, duration = words[start].start, word.end - words[start].start
+        if len(current) < 4 or duration > 12:
             continue
-        if checked == MAX_REVIEW_WINDOWS:
-            break
-        checked += 1
-        sentence = _embedding(extractor, samples, words[start].start, word.end)
+        if len(set(current)) == 1:
+            if current[0] is None or duration < 2.4:
+                continue
+            # A missed turn leaves a whole sentence with the previous voice. Screen
+            # each long enough sentence once against the episode profiles.
+            sentence = _embedding(extractor, samples, begin, word.end)
+            if sentence is None:
+                continue
+            label = current[0]
+            other = max((name for name in profiles if name != label),
+                        key=lambda name: float(sentence @ profiles[name]))
+            if label not in profiles or sentence @ profiles[other] - sentence @ profiles[label] < .08:
+                continue
+            # Similar voices yield small or inconsistent margins. Require the nearby
+            # references to agree for the whole sentence and for each half.
+            middle = (begin + word.end) / 2
+            margins = [local_margin(begin, word.end, sentence, other, label)]
+            for a, b in ((begin, middle), (middle, word.end)):
+                half = _embedding(extractor, samples, a, b)
+                margins.append(None if half is None else local_margin(begin, word.end, half, other, label))
+            if (any(value is None for value in margins) or margins[0] < .1
+                    or min(margins[1:]) < .05):
+                continue
+            labels[start:first] = [other] * len(current)
+            relabelled += 1
+            continue
+        counts = sorted(((current.count(name), name) for name in set(current) if name), reverse=True)
+        conflict = len(counts) >= 2 and counts[0][0] > counts[1][0]
+        if duration >= 1.2:
+            if checked == MAX_REVIEW_WINDOWS:
+                continue
+            checked += 1
+        elif duration < .8 or not conflict or short == MAX_REVIEW_WINDOWS:
+            continue
+        else:
+            short += 1
+        sentence = _embedding(extractor, samples, begin, word.end)
         if sentence is None:
             continue
         ranked = sorted(((float(sentence @ profile), label) for label, profile in profiles.items()),
@@ -514,12 +581,25 @@ def _recheck_sentence_context(words, labels, tracks, samples, overlapping):
         score, label = ranked[0]
         # Agreement among the already labelled words is additional evidence.
         margin = .05 if all(value in (None, label) for value in current) else .075
-        if score < .5 or score - ranked[1][0] < margin or current.count(label) < 2:
+        if duration >= 1.2 and score >= .5 and score - ranked[1][0] >= margin and current.count(label) >= 2:
+            # A continuous sentence can have a dominant voice even during brief crosstalk.
+            # Keeping its word timestamps allows the UI to retain the precise cue positions.
+            labels[start:first] = [label] * len(current)
+            overlapping.difference_update(id(item) for item in words[start:first])
             continue
-        # A continuous sentence can have a dominant voice even during brief crosstalk.
-        # Keeping its word timestamps allows the UI to retain the precise cue positions.
-        labels[start:first] = [label] * len(current)
-        overlapping.difference_update(id(item) for item in words[start:first])
+        # Global evidence is weak for short sentences. Settle a conflict between
+        # labelled fragments only if nearby voices confirm the majority label.
+        # Withheld overlap words stay unlabelled.
+        if not conflict:
+            continue
+        label = counts[0][1]
+        local = [local_margin(begin, word.end, sentence, label, other) for _, other in counts[1:]]
+        if all(value is not None and value >= .06 for value in local):
+            labels[start:first] = [label if value else None for value in current]
+            relabelled += 1
+    if relabelled:
+        logging.getLogger(__name__).info("Sentence context relabelled %d sentences with nearby voice evidence",
+                                         relabelled)
 
 
 def speaker_segments(segments, tracks, language, samples=None, *, review_model=None, candidates=()):

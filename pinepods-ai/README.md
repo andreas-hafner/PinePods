@@ -112,6 +112,12 @@ text and time range in the saved transcript. For fragmented sentences,
 the job compares the complete sentence audio with sustained voice
 references. Strong evidence can restore a dominant speaker across its
 cues, including when a brief overlapping voice interrupted the alignment.
+A sentence of at least 2.4 seconds that carries one label throughout is
+screened once against the voice profiles. Its label changes only when the
+profiles, nearby sustained speech of both voices and each half of the
+sentence agree on the other voice. Short conflicting fragments follow the
+majority label only with the same nearby evidence. Otherwise the existing
+labels remain.
 
 ### Optional Whisper glossary
 
