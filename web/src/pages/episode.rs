@@ -284,14 +284,23 @@ fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
     cues
 }
 
-fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, Option<&str>)> {
+#[derive(Debug, PartialEq)]
+enum BlockHeading<'a> {
+    None,
+    Speaker(&'a str),
+    // Diarization left the voice open, e.g. during crosstalk. Marking the block keeps
+    // readers from attributing it to the previous speaker.
+    Unassigned,
+}
+
+fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, BlockHeading<'_>)> {
     let first_label = cues.iter().find_map(|cue| cue.speaker.as_deref());
     let multiple = cues.iter().filter_map(|cue| cue.speaker.as_deref())
         .any(|label| Some(label) != first_label);
     let mut blocks = Vec::new();
     let mut start = 0;
     let mut active = None;
-    let mut heading = None;
+    let mut heading = BlockHeading::None;
     for (i, cue) in cues.iter().enumerate() {
         let mut label = cue.speaker.as_deref();
         // Keep a short unlabeled cue in the surrounding block when both
@@ -317,7 +326,11 @@ fn transcript_blocks(cues: &[TranscriptCue]) -> Vec<(std::ops::Range<usize>, Opt
             }
             start = i;
             // A paragraph break within the same turn does not repeat the label.
-            heading = if changed && multiple { label } else { None };
+            heading = match label {
+                _ if !(changed || i == 0) || !multiple => BlockHeading::None,
+                Some(label) => BlockHeading::Speaker(label),
+                None => BlockHeading::Unassigned,
+            };
             active = label;
         }
     }
@@ -625,7 +638,11 @@ pub fn transcript_inline(props: &TranscriptInlineProps) -> Html {
                                     let first = range.start;
                                     html! {
                                     <div class="ep-transcript-block" key={first}>
-                                        { speaker.map(|speaker| html! { <strong class="ep-transcript-speaker">{ speaker }</strong> }).unwrap_or_default() }
+                                        { match speaker {
+                                            BlockHeading::Speaker(speaker) => html! { <strong class="ep-transcript-speaker">{ speaker }</strong> },
+                                            BlockHeading::Unassigned => html! { <strong class="ep-transcript-speaker is-unassigned">{ i18n.t("episode.transcript_speaker_unassigned") }</strong> },
+                                            BlockHeading::None => html! {},
+                                        } }
                                         { for range.map(|i| {
                                             let cue = &cues[i];
                                             let is_ad = ad_ranges.iter().any(|(s, e)| cue.start < *e && cue.end > *s);
@@ -3391,7 +3408,7 @@ pub fn epsiode() -> Html {
 #[cfg(test)]
 mod transcript_tests {
     use super::{
-        is_feed_transcript, parse_transcript_cues, transcript_blocks, transcript_running,
+        is_feed_transcript, parse_transcript_cues, BlockHeading, transcript_blocks, transcript_running,
         transcript_with_status, Transcript,
     };
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -3445,9 +3462,24 @@ mod transcript_tests {
     fn speaker_headers_only_start_distinct_labeled_blocks() {
         let content = "00:00:00 --> 00:00:01\n<v Host>One</v>\n\n00:00:01 --> 00:00:02\n<v Host>Two</v>\n\n00:00:02 --> 00:00:03\nUnknown\n\n00:00:03 --> 00:00:04\n<v Host>Three</v>\n\n00:00:04 --> 00:00:05\n<v Guest>Four</v>\n";
         let cues = parse_transcript_cues(content);
-        assert_eq!(transcript_blocks(&cues), vec![(0..4, Some("Host")), (4..5, Some("Guest"))]);
-        assert_eq!(transcript_blocks(&cues[..4]), vec![(0..4, None)]);
-        assert_eq!(transcript_blocks(&cues[..3]), vec![(0..2, None), (2..3, None)]);
+        assert_eq!(transcript_blocks(&cues), vec![(0..4, BlockHeading::Speaker("Host")), (4..5, BlockHeading::Speaker("Guest"))]);
+        assert_eq!(transcript_blocks(&cues[..4]), vec![(0..4, BlockHeading::None)]);
+        assert_eq!(transcript_blocks(&cues[..3]), vec![(0..2, BlockHeading::None), (2..3, BlockHeading::None)]);
+    }
+
+    #[wasm_bindgen_test]
+    fn unlabeled_blocks_between_speakers_are_marked_as_unassigned() {
+        // Just above the 1.2 s limit for keeping an unlabeled cue in the surrounding turn.
+        let content = "00:00:00.000 --> 00:00:01.000\n<v Host>One</v>\n\n00:00:01.000 --> 00:00:02.210\nTwo voices\n\n00:00:02.210 --> 00:00:03.000\n<v Host>Three</v>\n\n00:00:03.000 --> 00:00:04.000\n<v Guest>Four</v>\n";
+        let cues = parse_transcript_cues(content);
+        assert_eq!(transcript_blocks(&cues), vec![
+            (0..1, BlockHeading::Speaker("Host")), (1..2, BlockHeading::Unassigned),
+            (2..3, BlockHeading::Speaker("Host")), (3..4, BlockHeading::Speaker("Guest"))]);
+        // Unlabeled text in a transcript with a single named voice is not flagged.
+        assert_eq!(transcript_blocks(&cues[..3]), vec![(0..1, BlockHeading::None), (1..2, BlockHeading::None), (2..3, BlockHeading::None)]);
+        // An unlabeled opening before the first speaker is still marked.
+        assert_eq!(transcript_blocks(&cues[1..]), vec![
+            (0..1, BlockHeading::Unassigned), (1..2, BlockHeading::Speaker("Host")), (2..3, BlockHeading::Speaker("Guest"))]);
     }
 
     #[wasm_bindgen_test]

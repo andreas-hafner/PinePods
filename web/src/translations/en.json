@@ -494,6 +494,7 @@
     "transcript_find_none": "No matches",
     "transcript_find_prev": "Previous match",
     "transcript_find_next": "Next match",
+    "transcript_speaker_unassigned": "Speaker unclear",
     "transcript_jumped_to": "Found at {time}",
     "transcript_play_from_here": "Play from here",
     "transcript_jump_here": "Jump to this point"

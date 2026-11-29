@@ -10053,6 +10053,7 @@ body.search-takeover-open .drawer-icon { display: none; }
     clip-path: inset(50%);
 }
 .ep-transcript-speaker { margin-inline-end: 8px; }
+.ep-transcript-speaker.is-unassigned { color: var(--text-secondary-color); font-style: italic; font-weight: 500; }
 
 /* Inline ad review (#790) */
 .ep-ad-review { margin-top: 14px; }

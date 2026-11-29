@@ -424,6 +424,7 @@
     "transcript_find_none": "",
     "transcript_find_prev": "",
     "transcript_find_next": "",
+    "transcript_speaker_unassigned": "Sprecher unklar",
     "transcript_jumped_to": "",
     "transcript_play_from_here": "",
     "transcript_jump_here": ""
