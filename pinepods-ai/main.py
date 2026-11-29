@@ -58,6 +58,9 @@ MODELS_DIR = os.path.realpath(os.getenv("PINEPODS_AI_MODELS_DIR", os.getenv("HF_
 LLM_MODEL_DEFAULT = os.getenv("AI_LLM_MODEL", "")
 LLM_N_CTX = int(os.getenv("AI_LLM_N_CTX", "8192"))
 LLM_MAX_TOKENS = int(os.getenv("AI_LLM_MAX_TOKENS", "1024"))
+# Optional local GGUF (under MODELS_DIR) that reads unlabelled speaker turns from the
+# conversation after diarization. Transcript text stays on this host.
+SPEAKER_LLM = os.getenv("PINEPODS_AI_SPEAKER_LLM", "")
 # Retries for a remote LLM endpoint on 429/5xx (with exponential backoff).
 LLM_MAX_RETRIES = int(os.getenv("AI_LLM_MAX_RETRIES", "4"))
 # Only files under this base may be transcribed (prevents path-traversal reads).
@@ -287,6 +290,29 @@ def transcribe(req: TranscribeRequest, x_ai_token: Optional[str] = Header(defaul
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 
+def _speaker_text_review():
+    """Return a JSON-constrained chat call for speaker turns, or None when not configured."""
+    if not SPEAKER_LLM:
+        return None
+    try:
+        _resolve_gguf_path(SPEAKER_LLM)
+    except HTTPException as e:
+        log.warning("Speaker text review disabled: %s", e.detail)
+        return None
+
+    def review(system: str, user: str, schema: dict) -> str:
+        # llama.cpp must not run concurrently with an ad detection.
+        with _llm_lock, _llama_models.use(SPEAKER_LLM) as llama:
+            out = llama.create_chat_completion(
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                temperature=0, max_tokens=200, seed=0,
+                response_format={"type": "json_object", "schema": schema},
+            )
+        return out["choices"][0]["message"]["content"]
+
+    return review
+
+
 def _transcribe(model, model_name: str, path: str, language: Optional[str]):
     started = time.time()
     log.info("Transcribing %s (model=%s)", path, model_name)
@@ -333,6 +359,7 @@ def _transcribe(model, model_name: str, path: str, language: Optional[str]):
             segments = list(speaker_segments(
                 timed_segments, tracks, info.language, audio,
                 review_model=diarization_model, candidates=overlap_candidates,
+                review_text=_speaker_text_review(),
             ))
 
         log.info("Transcribed %s in %.1fs (%d segments, lang=%s)",

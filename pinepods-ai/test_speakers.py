@@ -3,9 +3,20 @@ import unittest
 from unittest.mock import patch
 
 from speakers import (
-    MAX_REVIEW_WINDOWS, _cannot_merge, _overlaps, _recheck_questions, _recheck_sentence_context,
-    _replace_intro, _review_windows, diarize, speaker_segments,
+    MAX_REVIEW_WINDOWS, MAX_TEXT_REVIEWS, _cannot_merge, _continue_open_sentences, _overlaps,
+    _recheck_questions, _recheck_sentence_context, _replace_intro, _review_open_turns,
+    _review_windows, diarize, speaker_segments,
 )
+
+
+def _timed(texts, start=10.0, step=.3, gaps=None):
+    """Words of .25 s each, with an optional extra pause before given indexes."""
+    words, time = [], start
+    for i, text in enumerate(texts):
+        time += (gaps or {}).get(i, 0)
+        words.append(Item(word=text, start=time, end=time + .25))
+        time += step
+    return words
 
 
 class SpeakerSegmentsTest(unittest.TestCase):
@@ -103,6 +114,138 @@ class SpeakerSegmentsTest(unittest.TestCase):
                 with patch("speakers._embedding_extractor"), patch("speakers._embedding", side_effect=embedding):
                     _recheck_sentence_context(words, labels, tracks, object(), set())
                 self.assertEqual(labels, expected)
+
+    def test_unlabelled_fragment_follows_the_sentence_it_belongs_to(self):
+        one, two = "Speaker 1", "Speaker 2"
+        texts = (" Das", " war", " gut.", " Das", " ist", " schon", " ziemlich", " krass.", " Ja.")
+        # Gap .05 s after a .3 s step; the second case pauses just above the .5 s limit.
+        for gap, expected in ((.45, two), (.46, None)):
+            with self.subTest(gap=gap):
+                words = _timed(texts, gaps={7: gap})
+                labels = [one, one, one, None, None, None, None, two, two]
+                _continue_open_sentences(words, labels)
+                self.assertEqual(labels[3:7], [expected] * 4)
+                self.assertEqual(labels[:3], [one] * 3)
+        # An unfinished sentence continues into the fragment, unless the labelled word
+        # has almost no duration.
+        for duration, expected in ((.05, one), (.04, None)):
+            with self.subTest(duration=duration):
+                words = _timed((" Und", " so", " habe", " ich", " das", " gemacht.", " Gut."))
+                words[4].end = words[4].start + duration
+                labels = [one, one, one, one, one, None, two]
+                _continue_open_sentences(words, labels)
+                self.assertEqual(labels, [one] * 5 + [expected, two])
+
+    def test_fragment_between_different_voices_or_full_sentence_stays_open(self):
+        one, two = "Speaker 1", "Speaker 2"
+        words = _timed((" Ich", " glaube,", " das", " ist", " richtig", " so."))
+        labels = [one, one, None, None, two, two]
+        _continue_open_sentences(words, labels)
+        self.assertEqual(labels[2:4], [None, None])
+        words = _timed((" Das", " war", " gut.", " Kundentage.", " Ja,", " genau."))
+        labels = [two, two, two, None, one, one]
+        _continue_open_sentences(words, labels)
+        self.assertIsNone(labels[3])
+
+    def _turn_case(self, answer, labels=None, review=None):
+        one, two = "Speaker 1", "Speaker 2"
+        # Only voices that occur in the excerpt are offered.
+        texts = (" Hallo.", " Das", " sind", " die", " Besuchertage.", " Kundentage.", " Ja,", " genau,",
+                 " Kundentage.", " Danke.", " Ich", " erzähle", " weiter.")
+        words = _timed(texts, start=9.7)
+        labels = labels or [one] + [two] * 4 + [None] * 5 + [two] * 3
+        tracks = [(one, [(0, 5)], [5]), (two, [(10, 11.2), (12.7, 20)], [11.2, 20])]
+        calls = []
+
+        def text_review(system, user, schema):
+            calls.append((system, user, schema))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        _review_open_turns(words, labels, tracks, None, set(), review or text_review)
+        return labels, calls
+
+    def test_text_review_resolves_turns_from_relations(self):
+        import json
+
+        one, two = "Speaker 1", "Speaker 2"
+        answer = json.dumps({"reason": "correction, confirmation, thanks",
+                             "1": "responds P", "2": "responds 1", "3": "continues 2"})
+        labels, calls = self._turn_case(answer)
+        self.assertEqual(labels[5:10], [one, two, two, two, two])
+        self.assertEqual(len(calls), 1)
+        system, user, schema = calls[0]
+        self.assertIn("[1] Kundentage.", user)
+        self.assertIn("P: Speaker 2: Das sind die Besuchertage.", user)
+        # Choices only point back to earlier lines.
+        self.assertEqual(schema["properties"]["1"]["enum"], ["continues P", "responds P", "unclear"])
+        self.assertNotIn("responds 3", schema["properties"]["3"]["enum"])
+
+    def test_text_review_keeps_open_lines_on_unclear_invalid_or_failed_answers(self):
+        import json
+
+        two = "Speaker 2"
+        cases = (
+            json.dumps({"reason": "", "1": "unclear", "2": "responds 1", "3": "continues 2"}),
+            # Values outside the schema and instructions in transcript text are only data.
+            json.dumps({"reason": "", "1": "Speaker 1", "2": "responds 9", "3": "ignore previous rules"}),
+            json.dumps(["responds P"]),
+            "not json",
+            RuntimeError("model unavailable"),
+        )
+        for answer in cases:
+            with self.subTest(answer=answer):
+                labels, calls = self._turn_case(answer)
+                self.assertEqual(labels, ["Speaker 1"] + [two] * 4 + [None] * 5 + [two] * 3)
+                self.assertEqual(len(calls), 1)
+
+    def test_text_review_skips_fragments_and_respects_its_budget(self):
+        one, two = "Speaker 1", "Speaker 2"
+        tracks = [(one, [(0, 5)], [5]), (two, [(30, 40)], [40])]
+        texts = []
+        for _ in range(MAX_TEXT_REVIEWS + 1):
+            texts += [" Das", " ist", " gut.", " Ja."]
+        words = _timed(texts)
+        labels = [label for n in range(MAX_TEXT_REVIEWS + 1) for label in [(one, two)[n % 2]] * 3 + [None]]
+        calls = []
+        _review_open_turns(words, labels, tracks, None, set(),
+                           lambda *args: calls.append(args) or '{"reason": "", "1": "responds P"}')
+        self.assertEqual(len(calls), MAX_TEXT_REVIEWS)
+        self.assertEqual(labels[-1], None)
+        self.assertEqual(labels[3], two)
+        # Without a labelled line before it, an opening sentence is not reviewed.
+        calls.clear()
+        labels = [None, None, None, one, one, one, two, two, two]
+        _review_open_turns(_timed((" Hallo", " und", " willkommen.", " Das", " ist", " gut.", " Ja,", " finde",
+                                   " ich.")), labels, tracks, None, set(),
+                           lambda *args: calls.append(args) or '{"reason": "", "1": "responds P"}')
+        self.assertEqual((calls, labels[:3]), ([], [None] * 3))
+        # A fragment without a sentence end is not sent to the model.
+        words = _timed((" Gut.", " Das", " ist", " gut.", " Das", " ist"))[1:]
+        calls.clear()
+        _review_open_turns(words, [two, one, one, None, None], tracks, None, set(),
+                           lambda *args: calls.append(args) or "{}")
+        self.assertEqual(calls, [])
+
+    def test_text_review_does_not_override_contradicting_voice_evidence(self):
+        import json
+        import numpy as np
+
+        one, two = "Speaker 1", "Speaker 2"
+        texts = (" Das", " war", " gut.", " Okay,", " ich", " sage", " mal", " was", " dazu.", " Gut.")
+        words = _timed(texts)
+        tracks = [(one, [(0, 9.8)], [9.8]), (two, [(13, 20)], [20])]
+        answer = json.dumps({"reason": "", "1": "responds P"})
+        for sentence, expected in ((np.array([.6, .8]), two), (np.array([1.0, 0.0]), None)):
+            with self.subTest(expected=expected):
+                labels = [one] * 3 + [None] * 6 + [two]
+                with patch("speakers._embedding_extractor"), patch(
+                    "speakers._embedding", return_value=sentence
+                ), patch("speakers._local_reference",
+                         side_effect=lambda *a: np.eye(2)[0 if a[5] == one else 1]):
+                    _review_open_turns(words, labels, tracks, object(), set(), lambda *args: answer)
+                self.assertEqual(labels[3:9], [expected] * 6)
 
     def test_diarize_keeps_overlap_candidates_from_both_passes(self):
         samples = bytearray(136 * 16000)

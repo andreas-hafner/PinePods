@@ -119,6 +119,23 @@ sentence agree on the other voice. Short conflicting fragments follow the
 majority label only with the same nearby evidence. Otherwise the existing
 labels remain.
 
+Unlabelled fragments without a sentence end take the voice of the
+labelled words they run on into, and a fragment that completes an
+unfinished labelled sentence takes that voice. Fragments between two
+different voices stay unlabelled.
+
+Complete unlabelled sentences can additionally be read from the
+conversation by a local GGUF model. Set `PINEPODS_AI_SPEAKER_LLM` to a file
+name in `PINEPODS_AI_MODELS_DIR`. The model sees the excerpt with its
+anonymous labels and only decides, under a JSON schema, which earlier line
+each sentence continues or responds to. The job derives the labels from
+these relations and keeps a sentence unlabelled when the answer is
+unclear, invalid or contradicted by the sentence's own audio. At most 64
+passages are reviewed per episode. Transcript text stays on the host.
+Small models judged turns unreliably in testing. Mistral Small 3.2 24B
+(Q4_K_M, about 14 GB RAM) resolved the tested cases and added about
+two and a half minutes on a 16-core CPU for a 68-minute episode.
+
 ### Optional Whisper glossary
 
 Set `PINEPODS_AI_GLOSSARY` to a JSON object mapping a podcast's embedded

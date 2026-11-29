@@ -8,6 +8,7 @@ import os
 
 INTRO_DURATION = 120
 MAX_REVIEW_WINDOWS = 128
+MAX_TEXT_REVIEWS = 64
 
 
 def _diarizer(segmentation, embedding):
@@ -602,7 +603,176 @@ def _recheck_sentence_context(words, labels, tracks, samples, overlapping):
                                          relabelled)
 
 
-def speaker_segments(segments, tracks, language, samples=None, *, review_model=None, candidates=()):
+TEXT_REVIEW_PROMPT = """You read short excerpts of podcast transcripts with two anonymous speakers. \
+Some lines are numbered and have no label, because the speakers talked over each other or the \
+audio was unclear. Line P is the labelled line directly before line 1. For each numbered line, \
+decide from the conversation and the sentence structure whether it continues an earlier line \
+of the same person ("continues") or responds to an earlier line of the other person \
+("responds"), and name that line: P or an earlier number. Usually a line relates to the \
+line directly before it; name an earlier line only when the text clearly goes back to it. \
+Replies, confirmations, corrections, agreement and thanks respond. A sentence that carries \
+on the same thought continues. Answer "unclear" when the text does not decide it.
+
+Example:
+A: Wir sind am Montag in Berlin.
+P: B: Ich bin auch dabei.
+[1] Dienstag.
+[2] Ja, stimmt, Dienstag.
+[3] Danke dir.
+A: Und dann geht es weiter.
+Answer: {"reason": "1 corrects the day B named, 2 confirms the correction, 3 thanks for it", \
+"1": "responds P", "2": "responds 1", "3": "continues 2"}
+
+Example:
+P: B: Ich habe das gestern noch fertig gebaut.
+[1] Das hat ziemlich lange gedauert.
+A: Glaube ich dir.
+Answer: {"reason": "1 carries on the report of B", "1": "continues P"}
+
+Example:
+P: A: Das war es für heute.
+[1] Ja.
+B: Bis zum nächsten Mal.
+Answer: {"reason": "a short ja fits either speaker", "1": "unclear"}"""
+
+
+def _sentence_end(word):
+    return word.word.rstrip().endswith((".", "?", "!"))
+
+
+def _open_pieces(words, labels):
+    """Split runs of unlabelled words at sentence ends."""
+    for label, members in groupby(range(len(words)), key=labels.__getitem__):
+        if label is not None:
+            continue
+        run = list(members)
+        pieces, begin = [], run[0]
+        for i in run:
+            if i == run[-1] or _sentence_end(words[i]):
+                pieces.append((begin, i + 1))
+                begin = i + 1
+        yield pieces
+
+
+def _continue_open_sentences(words, labels):
+    """Give an unlabelled fragment the voice of the labelled sentence it belongs to."""
+    assigned = 0
+    for pieces in list(_open_pieces(words, labels)):
+        for a, b in (pieces[0], pieces[-1]) if len(pieces) > 1 else pieces:
+            # Without sentence-final punctuation, words run on into the next speech of the
+            # same sentence, and an unfinished sentence continues into the fragment. A word
+            # Whisper squeezed to almost no time carries no voice evidence of its own.
+            left = (labels[a - 1] if a and not _sentence_end(words[a - 1])
+                    and words[a - 1].end - words[a - 1].start >= .05
+                    and words[a].start - words[a - 1].end <= .5 else None)
+            right = (labels[b] if b < len(words) and not _sentence_end(words[b - 1])
+                     and words[b].end - words[b].start >= .05
+                     and words[b].start - words[b - 1].end <= .5 else None)
+            label = left or right
+            if label and (left is None or right is None or left == right):
+                labels[a:b] = [label] * (b - a)
+                assigned += 1
+    if assigned:
+        logging.getLogger(__name__).info("Sentence continuity labelled %d unlabelled fragments", assigned)
+
+
+def _turn_lines(words, labels, start, end):
+    lines = []
+    for label, members in groupby(range(start, end), key=labels.__getitem__):
+        text = "".join(words[i].word for i in members).strip()
+        lines.append(f"{label or '?'}: {text}")
+    return lines
+
+
+def _review_open_turns(words, labels, tracks, samples, overlapping, review_text):
+    """Assign unlabelled sentences from the conversation, unless the audio contradicts it."""
+    import json
+
+    names = [label for label, spans, _ in tracks if any(end - start >= 4 for start, end in spans)]
+    if len(names) < 2:
+        return
+    extractor = cache = None
+    reviewed = assigned = 0
+    for pieces in list(_open_pieces(words, labels)):
+        if reviewed == MAX_TEXT_REVIEWS:
+            break
+        first, last = pieces[0][0], pieces[-1][1] - 1
+        # Fragments follow sentence continuity instead. Relations need a labelled
+        # line directly before the passage.
+        if not first or not any(_sentence_end(words[b - 1]) for a, b in pieces):
+            continue
+        after = min(len(words), last + 41)
+        # Offer the voices of the excerpt. Look further back when only one is present.
+        for span in (80, 200):
+            before = max(0, first - span)
+            while before < first and before and not _sentence_end(words[before - 1]):
+                before += 1
+            present = [name for name in names
+                       if any(labels[i] == name for i in [*range(before, first), *range(last + 1, after)])]
+            if len(present) >= 2:
+                break
+        if len(present) != 2:
+            continue
+        lines = _turn_lines(words, labels, before, first)
+        lines[-1] = "P: " + lines[-1]
+        lines += [f"[{n}] {''.join(words[i].word for i in range(a, b)).strip()}"
+                  for n, (a, b) in enumerate(pieces, 1)]
+        lines += _turn_lines(words, labels, last + 1, after)
+        keys = [str(n) for n in range(1, len(pieces) + 1)]
+        options = {key: [f"{relation} {target}" for target in reversed(["P", *keys[:n]])
+                         for relation in ("continues", "responds")] + ["unclear"]
+                   for n, key in enumerate(keys)}
+        schema = {"type": "object", "additionalProperties": False, "required": ["reason", *keys],
+                  "properties": {"reason": {"type": "string", "maxLength": 300},
+                                 **{key: {"enum": options[key]} for key in keys}}}
+        question = ("\n".join(lines) + "\n\nFor each numbered line: which earlier line does it continue "
+                    "or respond to? Answer with JSON containing a short reason and "
+                    + ", ".join(f'"{key}"' for key in keys) + ".")
+        reviewed += 1
+        try:
+            answer = json.loads(review_text(TEXT_REVIEW_PROMPT, question, schema))
+        except Exception:
+            logging.getLogger(__name__).warning("Text review of a speaker turn failed", exc_info=True)
+            continue
+        # The model judges how lines relate, which text shows more reliably than
+        # anonymous labels. Resolve the voices from the last labelled line.
+        voices = {"P": labels[first - 1] if first else None}
+        for key, (a, b) in zip(keys, pieces):
+            relation, _, target = str(answer.get(key) if isinstance(answer, dict) else "").partition(" ")
+            label = voices.get(target)
+            if label in present and relation in ("continues", "responds"):
+                voices[key] = label if relation == "continues" else present[present[0] == label]
+            label = voices.get(key)
+            if label is None:
+                continue
+            if not _sentence_end(words[b - 1]):
+                continue
+            # Text alone must not override clear voice evidence. Crosstalk mixes both
+            # voices, and short pieces give no stable embedding.
+            if (samples is not None and words[b - 1].end - words[a].start >= 1
+                    and not any(id(words[i]) in overlapping for i in range(a, b))):
+                if extractor is None:
+                    extractor, cache = _embedding_extractor(), {}
+                piece = _embedding(extractor, samples, words[a].start, words[b - 1].end)
+                margins = []
+                for other in present:
+                    if other == label or piece is None:
+                        continue
+                    mine = _local_reference(extractor, samples, tracks, words[a].start, words[b - 1].end, label, cache)
+                    theirs = _local_reference(extractor, samples, tracks, words[a].start, words[b - 1].end, other, cache)
+                    if mine is not None and theirs is not None:
+                        margins.append(float(piece @ mine - piece @ theirs))
+                if margins and min(margins) < -.08:
+                    voices.pop(key)
+                    continue
+            labels[a:b] = [label] * (b - a)
+            assigned += 1
+    logging.getLogger(__name__).info("Text review checked %d unlabelled passages and assigned %d sentences",
+                                     reviewed, assigned)
+
+
+def speaker_segments(segments, tracks, language, samples=None, *, review_model=None, candidates=(),
+                     review_text=None):
     """Build timed display cues from word timestamps and diarized voice tracks."""
     words = [word for segment in segments for word in (segment.words or ())]
     labels = [_speaker(word.start, word.end, tracks) for word in words]
@@ -618,6 +788,10 @@ def speaker_segments(segments, tracks, language, samples=None, *, review_model=N
     if samples is not None and review_model is not None and (len(tracks) >= 2 or candidates):
         overlapping = _review_overlapping_words(words, labels, review_model, samples, candidates)
         _recheck_sentence_context(words, labels, tracks, samples, overlapping)
+    if len(tracks) >= 2:
+        _continue_open_sentences(words, labels)
+    if review_text is not None:
+        _review_open_turns(words, labels, tracks, samples, overlapping, review_text)
     labels = iter(labels)
     # Keep the original text and timing for segments where Whisper supplied no words.
     groups = []
